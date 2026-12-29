@@ -1,0 +1,310 @@
+namespace kite
+
+pub struct Inline {
+    priv constants: Map<str,f64>
+    priv tags: str
+    priv shape: str
+    priv loops: u64
+    priv particles: Option<Particles>
+    priv glitter: bool
+    priv samples: Vec<LoopValue>
+    priv start: Arithmetic
+    priv stop: Arithmetic
+    priv layer: Arithmetic
+    priv align: Arithmetic
+    priv cx: Arithmetic
+    priv cy: Arithmetic
+    priv mx: Vec<Arithmetic>
+    priv my: Vec<Arithmetic>
+    priv mt: Vec<Arithmetic>
+    priv size: Vec<Arithmetic>
+}
+
+priv fn literal(s: str) -> Option<str> {
+    if s.len()<2 || (s.byte(0)!='"' && s.byte(0)!='\'') || s.byte(s.len()-1)!=s.byte(0) { return .None }
+    let body = s[1..s.len()-1].clone()
+    if body.contains("\n") || body.contains("\r") || body.contains(s[0..1]) { return .None }
+    let text = body.replace("\\\\","\\")
+    if text.replace("\\","\\\\") != body { return .None }
+    .Some(move text)
+}
+
+priv fn pair(s: str,unit: str,job: Job,constants: Map<str,f64>,slots: Map<str,u64>=[]) -> Option<Vec<Arithmetic>> {
+    let numbers: Vec<Arithmetic> = []
+    if !s.is_empty() {
+        for v in arguments(s) {
+            if numbers.len() == 2 { return .None }
+            let op = arithmetic(v,unit,job,constants,slots) ?? { return .None }
+            numbers.push(move op)
+        }
+    }
+    .Some(move numbers)
+}
+
+priv fn result_shape(fx: Effect,unit: str) -> Option<str> {
+    if fx.result == "$unit.text" || fx.result == "$unit.text_stripped" { return .Some("") }
+    if fx.result.starts_with("shape.") { return named_shape(fx.result) }
+    let s = literal(fx.result) ?? { return .None }
+    if !s.starts_with("m ") || s.contains("{") || s.contains("r") { return .None }
+    .Some(move s)
+}
+
+pub fn named_shape(expression: str) -> Option<str> {
+    let name = expression[6..expression.len()]
+    let shapes = drawings()
+    if shapes is .Table(entries) {
+        for e in entries {
+            if show_value(e.key)==name { return .Some(show_value(e.value)) }
+        }
+    }
+    .None
+}
+
+pub fn inline_plan(job: Job,fx: Effect,constants: Map<str,f64>=[]) -> Option<Inline> needs { lua.Host } {
+    if fx.auto4 || fx.vertical || fx.reverse || !fx.fun_x.is_empty() ||
+        !fx.fun_y.is_empty() || !fx.from.is_empty() || !fx.to.is_empty() || !fx.scale_x.is_empty() ||
+        !fx.scale_y.is_empty() || fx.start.contains("fx.") || fx.stop.contains("fx.dur") ||
+        fx.stop.contains("fx.pos_") || fx.cx.contains("fx.pos_") || fx.cy.contains("fx.pos_") { return .None }
+    let unit = match fx.template {
+        "Syl" => "syl",
+        "Char" | "Translation Char" => "char",
+        "Word" | "Translation Word" => "word",
+        "Line" | "Translation Line" => "line",
+        _ => return .None,
+    }
+    let loops = std.num.parse_u64(fx.loops) ?? { return .None }
+    if loops == 0 || loops > 100000 { return .None }
+    let pixel=fx.result.starts_with("text.particles") || fx.result.starts_with("text.to_pixels")
+    let inputs=parameters(fx,unit,job,pixel,constants) ?? { return .None }
+    let params=inputs.literals
+    let particles:Option<Particles>=if pixel {
+        if loops!=1 { return .None }
+        .Some(particle_plan(bind_parameters(fx.result,params),unit) ?? { return .None })
+    } else { .None }
+    let shape = if pixel { "" } else { result_shape(fx,unit) ?? { return .None } }
+    let flash=fx.tags.trim().starts_with("tag.glitter")
+    let body=fx.tags.trim()
+    if flash {
+        let parts=arguments(body)
+        if parts.is_empty() || parts.len()>2 || body.ends_with(",") || parts[0].replace(" ","")!="tag.glitter()" { return .None }
+        body=if parts.len()==2 { parts[1].clone() } else { "" }
+    }
+    let raw=if body.is_empty() { "" } else { literal(body) ?? { return .None } }
+    let tags=bind_parameters(raw,params)
+    if tags.contains("\\movevc(") || tags.contains("{") || tags.contains("}") { return .None }
+    let start = arithmetic(fx.start,unit,job,inputs.constants) ?? { return .None }
+    let stop = arithmetic(bind_parameters(fx.stop,params),unit,job,inputs.constants) ?? { return .None }
+    let layer = arithmetic(fx.layer,unit,job,inputs.constants) ?? { return .None }
+    let align = arithmetic(fx.align,unit,job,inputs.constants) ?? { return .None }
+    let cx = arithmetic(fx.cx,unit,job,inputs.constants) ?? { return .None }
+    let cy = arithmetic(fx.cy,unit,job,inputs.constants) ?? { return .None }
+    let mx = pair(fx.move_x,unit,job,inputs.constants,inputs.slots) ?? { return .None }
+    let my = pair(fx.move_y,unit,job,inputs.constants,inputs.slots) ?? { return .None }
+    let mt = pair(fx.move_t,unit,job,inputs.constants) ?? { return .None }
+    let size = pair(fx.size,unit,job,inputs.constants) ?? { return .None }
+    if mx.is_empty() || my.is_empty() || mt.len()==1 { return .None }
+    if !tags.is_empty() {
+        let simple = Program { constants:inputs.constants.clone() }
+        let ctx = tag_scope(job.lines[0],job,fx)
+        ctx.duration = 1000.0
+        if (try simple.expand(ctx,tags,false,0)).is_err() { return .None }
+    }
+    .Some(Inline {
+        constants:move inputs.constants,
+        tags:move tags, shape:move shape, loops:loops, glitter:flash, particles:move particles, start:move start, stop:move stop,
+        layer:move layer, align:move align, cx:move cx, cy:move cy,
+        mx:move mx, my:move my, mt:move mt, size:move size, samples:move inputs.expressions,
+    })
+}
+
+pub fn Inline.run(plan: Inline,mut out: Output,job: Job,fx: Effect,l: Line,d: Layout,units: Vec<Unit>,mut rng: std.rand.Rng,trace: lua.Value=.Nil) needs { lua.Host } fails { lua.Error } {
+    let ctx = tag_scope(l,job,fx)
+    let simple = Program { constants:plan.constants.clone() }
+    for u in units {
+        out.unit = u.i
+        let loops=if trace is .Nil { plan.loops } else { vec_len(trace)/2 }
+        let batch=ParticleBatch {}
+        let n:u64=0
+        while n<loops {
+            let j = n+1
+            out.iteration = if loops > 1 { j } else { 0u64 }
+            let m = if loops>1 { n.to_f64()/(loops-1).to_f64() } else { 0.0 }
+            let e = Event {
+                start:0.0, stop:0.0, x:0.0, y:0.0, layer:0.0,
+                text:if plan.shape.is_empty() { u.text.clone() } else { plan.shape.clone() },
+            }
+            let samples:Vec<f64>=[]
+            if !plan.samples.is_empty() {
+                if n==0 {
+                    for item in plan.samples { let _=item.code.value(l,u,e,1,0.0,mut rng) }
+                }
+                for item in plan.samples {
+                    let v=item.code.value(l,u,e,j,m,mut rng)
+                    if !v.is_finite() { fail field_failure(fx,31,item.row,"La variable ${item.name} debe tener un valor finito.",true,item.part) }
+                    samples.push(v)
+                }
+            }
+            e.start = plan.start.value(l,u,e,j,m,mut rng)
+            e.stop = plan.stop.value(l,u,e,j,m,mut rng)
+            e.x = plan.cx.value(l,u,e,j,m,mut rng)
+            e.y = plan.cy.value(l,u,e,j,m,mut rng)
+            if !(trace is .Nil) {
+                e.x+=num_at(trace,n*2+1)
+                e.y+=num_at(trace,n*2+2)
+            }
+            check_parameter(fx,12,e.start)?
+            check_parameter(fx,13,e.stop)?
+            check_parameter(fx,18,e.x)?
+            check_parameter(fx,19,e.y)?
+            let size=l.sx
+            if !plan.size.is_empty() {
+                let sx = plan.size[0].value(l,u,e,j,m,mut rng)
+                size=sx
+                let sy = if plan.size.len()==2 { plan.size[1].value(l,u,e,j,m,mut rng) } else { sx }
+                check_parameter(fx,28,sx)?
+                check_parameter(fx,28,sy)?
+                e.size = "\\fscx${number(sx)}\\fscy${number(sy)}"
+            }
+            e.align = plan.align.value(l,u,e,j,m,mut rng)
+            e.layer = plan.layer.value(l,u,e,j,m,mut rng)
+            check_parameter(fx,22,e.align)?
+            check_parameter(fx,23,e.layer)?
+            let x = plan.mx[0].value(l,u,e,j,m,mut rng,samples)
+            e.x2 = if plan.mx.len()==2 { plan.mx[1].value(l,u,e,j,m,mut rng,samples) } else { x }
+            let y = plan.my[0].value(l,u,e,j,m,mut rng,samples)
+            check_parameter(fx,24,x)?
+            check_parameter(fx,25,y)?
+            if plan.mx.len()>1 || plan.my.len()>1 {
+                e.position = 2
+                e.y2 = if plan.my.len()==2 { plan.my[1].value(l,u,e,j,m,mut rng,samples) } else { y }
+                check_parameter(fx,24,e.x2)?
+                check_parameter(fx,25,e.y2)?
+            }
+            if plan.mt.len()==2 {
+                e.t1 = plan.mt[0].value(l,u,e,j,m,mut rng)
+                e.t2 = plan.mt[1].value(l,u,e,j,m,mut rng)
+                check_parameter(fx,26,e.t1)?
+                check_parameter(fx,26,e.t2)?
+                if e.position==2 { e.position=3 }
+            }
+            if plan.glitter {
+                let flash=try { glitter([.Nil,.Num(0.0),.Num(e.stop-e.start),.Nil,.Nil,.Num(job.frame),.Num(size),.Num(random_unit(mut rng))])? } catch {
+                    lua.Error { message, .. } => fail field_failure(fx,30,0,message),
+                }
+                e.tags=string_arg(flash,0)
+            }
+            if plan.particles is .Some(plan_dots) {
+                if n==0 {
+                    batch=try { plan_dots.prepare(u.text,ctx.ratio,mut rng)? } catch {
+                        lua.Error { message, .. } => fail field_failure(fx,29,0,message),
+                    }
+                    loops=vec_len(batch.dots)/3
+                    if loops==0 { out.omissions.zero+=1; break }
+                }
+            }
+            if !plan.tags.is_empty() {
+                ctx.duration = e.stop-e.start
+                ctx.offset = l.start.to_f64()+u.start-e.start
+                ctx.unit_time = u.dur()
+                ctx.step = m
+                ctx.line_step = progress(u.i,u.n,m)
+                ctx.begin = n.to_f64()/loops.to_f64()
+                ctx.end = j.to_f64()/loops.to_f64()
+                ctx.x = e.x
+                ctx.y = e.y
+                let expanded = try { simple.expand(ctx,plan.tags,false,0)? } catch {
+                    lua.Error { message, .. } => fail field_failure(fx,30,0,message),
+                }
+                e.tags.push(expanded)
+            }
+            if plan.particles is .Some(plan_dots) {
+                e.text=plan_dots.render(batch,n,e,u,x,y,ctx.ratio,mut rng)
+            }
+            e.x = x
+            e.y = y
+            out.emit(job,fx,u,d,e)?
+            n+=1
+        }
+    }
+}
+
+priv fn trace_name(body: str,axis: str) -> Option<str> {
+    let pos=body.find("(") ?? { return .None }
+    if body[0..pos].trim()!="math.bezier" || !body.ends_with(")") { return .None }
+    let args=body[pos+1..body.len()-1].clone().split(",")
+    if args.len()!=2 || (literal(args[0].trim()) ?? "")!=axis { return .None }
+    let name=args[1].trim()
+    if name.is_empty() || !letter(name.byte(0)) { return .None }
+    for i in 1..name.len() {
+        if !letter(name.byte(i)) && !digit(name.byte(i)) { return .None }
+    }
+    .Some(name.clone())
+}
+
+priv fn trace_keys(fx: Effect,name: str) -> Option<Vec<str>> {
+    let keys:Vec<str>=[]
+    let path=false
+    let items=assignment_list(fx.variables) ?? { return .None }
+    for item in items {
+        let key=item.key
+        if key==name { path=true }
+        else {
+            if !fx.start.contains(key) && !fx.stop.contains(key) { return .None }
+            keys.push(key.clone())
+        }
+        let s=item.expression
+        let i:u64=0
+        while i<s.len() {
+            let k=i
+            let b=s.byte(i)
+            i+=1
+            if b<=32 || digit(b) || b=='.' || b=='+' || b=='-' || b=='/' || b=='*' || b==',' || b=='(' || b==')' { continue }
+            if !letter(b) { return .None }
+            while i<s.len() && (letter(s.byte(i)) || digit(s.byte(i)) || s.byte(i)=='.') { i+=1 }
+            let token=s[k..i]
+            if token=="xres" || token=="yres" || token=="ratio" || token=="shape.ratio" ||
+                token=="shape.reverse" || token=="shape.trajectory" || token=="shape.Ltrajectory" ||
+                token=="shape.Strajectory" || token.starts_with("l.") || token.starts_with("line.") ||
+                token.starts_with("syl.") || token.starts_with("char.") || token.starts_with("word.") { continue }
+            return .None
+        }
+    }
+    if !path { return .None }
+    .Some(move keys)
+}
+
+pub fn Program.trace_unit(mut p: Program,mut out: Output,job: Job,fx: Effect,l: Line,d: Layout,u: Unit) -> bool needs { lua.Host } fails { lua.Error } {
+    if fx.loops!="1" || fx.variables.is_empty() || fx.tags.contains("glitter") { return false }
+    let .Some(name)=trace_name(fx.fun_x,"x") else { return false }
+    if (trace_name(fx.fun_y,"y") ?? "")!=name { return false }
+    for id in 12u64..31 {
+        if fx.expression(id).contains("R") { return false }
+    }
+    let .Some(keys)=trace_keys(fx,name) else { return false }
+    let vm=p.take_vm()?
+    let drawing=vm.get_global(name) ?? .Nil
+    let constants:Map<str,f64>=[]
+    for key in keys {
+        let value=vm.get_global(key) ?? .Nil
+        if value is .Num(n) { constants.insert(key.clone(),n) }
+    }
+    p.vm=.Some(move vm)
+    if constants.len()!=keys.len() || drawing.to_str().is_none() { return false }
+    let base=fx.clone()
+    base.fun_x=""
+    base.fun_y=""
+    base.variables=""
+    let .Some(plan)=inline_plan(job,base,constants) else { return false }
+    if plan.particles.is_some() { return false }
+    p.field=14
+    let trace=trace_path(drawing.to_str() ?? "",2.0)?
+    p.field=0
+    let count=vec_len(trace)/2
+    if count==0 { return false }
+    if p.ticks%96+count-1>=96 { p.collect()? }
+    p.ticks+=count-1
+    if p.ticks>2000000 { fail invalid("La fase supera dos millones de iteraciones.") }
+    let rng=std.rand.seeded(job.seed)
+    plan.run(mut out,job,fx,l,d,[u.clone()],mut rng,trace)?
+    true
+}

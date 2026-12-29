@@ -1,0 +1,83 @@
+namespace kite
+
+priv fn cubic_flat(a: Point,b: Point,c: Point,d: Point,tangent: f64) -> bool {
+    let x = b.x-a.x
+    let y = b.y-a.y
+    for v in [Point { x: c.x-b.x,y: c.y-b.y },Point { x: d.x-c.x,y: d.y-c.y }] {
+        if v.x==0.0 && v.y==0.0 { continue }
+        if (x*v.y-y*v.x).abs()>tangent*(x*v.x+y*v.y) { return false }
+        x=v.x
+        y=v.y
+    }
+    true
+}
+
+priv fn half(a: Point,b: Point) -> Point {
+    Point { x: (a.x+b.x)*0.5,y: (a.y+b.y)*0.5 }
+}
+
+priv fn append_vertex(mut out: Vec<Point>,x: f64,y: f64) fails { lua.Error } {
+    if out.len()>=131072 { fail invalid("La curva supera 131 072 puntos. Reduce la escala o aumenta el paso.") }
+    out.push(Point { x: (x*1000.0).round()/1000.0,y: (y*1000.0).round()/1000.0,cmd: "l" })
+}
+
+priv fn split_line(mut out: Vec<Point>,end: Point,step: f64) fails { lua.Error } {
+    if out.is_empty() { return }
+    if step>0.0 {
+        let a = out[out.len()-1].clone()
+        let distance = a.dist(end)
+        if distance>step {
+            let n = bound(distance/step,131072)?
+            for i in 1..n {
+                let t = 1.0-(n-i).to_f64()*step/distance
+                append_vertex(mut out,between(a.x,end.x,t),between(a.y,end.y,t))?
+            }
+        }
+    }
+    append_vertex(mut out,end.x,end.y)?
+}
+
+priv fn divide_cubic(mut out: Vec<Point>,a: Point,b: Point,c: Point,d: Point,step: f64,tangent: f64,depth: u64) fails { lua.Error } {
+    if depth>=16 || cubic_flat(a,b,c,d,tangent) {
+        split_line(mut out,d,step)?
+        return
+    }
+    let ab = half(a,b)
+    let bc = half(b,c)
+    let cd = half(c,d)
+    let ac = half(ab,bc)
+    let bd = half(bc,cd)
+    let mid = half(ac,bd)
+    divide_cubic(mut out,a,ab,ac,mid,step,tangent,depth+1)?
+    divide_cubic(mut out,mid,bd,cd,d,step,tangent,depth+1)?
+}
+
+pub fn subdivide(data: Vec<Point>,step: f64,first_only: bool=false,tolerance: f64=1.0) -> Vec<Point> fails { lua.Error } {
+    let radians=tolerance*std.f64.PI/180.0
+    let tangent=std.f64.sin(radians)/std.f64.cos(radians)
+    let out: Vec<Point> = []
+    let cubic = false
+    let first: u64 = 0
+    let i: u64 = 0
+    while i<data.len() {
+        let p = data[i]
+        if !p.cmd.is_empty() { cubic = p.cmd=="b" }
+        if i==0 || p.cmd=="m" || p.cmd=="n" {
+            if i>0 && first_only { break }
+            first=i
+            out.push(Point { x:p.x,y:p.y,cmd:"m" })
+        } else if cubic {
+            if i+2>=data.len() || !data[i+1].cmd.is_empty() || !data[i+2].cmd.is_empty() {
+                fail invalid("Cada segmento de Bézier necesita dos puntos de control y un destino.")
+            }
+            if step>0.0 { append_vertex(mut out,data[i-1].x,data[i-1].y)? }
+            divide_cubic(mut out,data[i-1],p,data[i+1],data[i+2],step,tangent,0)?
+            i+=2
+        } else { split_line(mut out,p,step)? }
+        i+=1
+        if step>0.0 && (i==data.len() || data[i].cmd=="m" || data[i].cmd=="n") && data[first].dist(data[i-1])>0.0 {
+            split_line(mut out,data[first],step)?
+        }
+    }
+    out
+}

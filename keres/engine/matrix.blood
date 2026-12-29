@@ -1,0 +1,260 @@
+namespace kite
+
+priv fn matrix_output(values: [f64]) -> Vec<lua.Value> fails { lua.Error } {
+    let items: Vec<lua.Entry>=[]
+    for v in values {
+        if !v.is_finite() { fail invalid("El resultado de la operación matricial no es finito.") }
+        push_val(mut items,.Num(v))
+    }
+    [.Table(move items)]
+}
+
+priv fn square_order(n: u64) -> u64 {
+    let side=std.f64.sqrt(n.to_f64()).to_u64()
+    if side*side==n { side } else { 0 }
+}
+
+priv fn transposed(values: [f64]) -> Vec<f64> {
+    let out: Vec<f64>=[]
+    let n=square_order(values.len())
+    for i in 0..values.len() {
+        out.push(if n==0 { values[i] } else { values[(i%n)*n+i/n] })
+    }
+    out
+}
+
+priv fn matrix_product(a: [f64],b: [f64]) -> Vec<f64> fails { lua.Error } {
+    let rows=square_order(a.len())
+    let cols=square_order(b.len())
+    let out: Vec<f64>=[]
+    if rows>0 && rows==cols {
+        for i in 0..rows {
+            for j in 0..cols {
+                let v=0.0
+                for k in 0..rows { v+=b[i*rows+k]*a[k*cols+j] }
+                out.push(v)
+            }
+        }
+    } else if cols>0 && a.len()==cols {
+        for j in 0..cols {
+            let v=0.0
+            for k in 0..cols { v+=a[k]*b[k*cols+j] }
+            out.push(v)
+        }
+    } else if rows>0 && b.len()==rows {
+        for i in 0..rows {
+            let v=0.0
+            for k in 0..rows { v+=a[i*rows+k]*b[k] }
+            out.push(v)
+        }
+    } else {
+        fail invalid("math.matrix_mul no puede combinar listas de ${a.len()} y ${b.len()} elementos. Usa matrices cuadradas del mismo orden o un vector de ese orden.")
+    }
+    out
+}
+
+priv fn matrix_values(v: lua.Value,label: str) -> Vec<f64> fails { lua.Error } {
+    let values=number_list(v,label,1024)?
+    if values.is_empty() { fail invalid("La lista de $label está vacía.") }
+    values
+}
+
+priv fn combine_matrices(a: [lua.Value],sum: bool) -> Vec<lua.Value> fails { lua.Error } {
+    let name=if sum { "math.matrix_sum" } else { "math.matrix_mul" }
+    if a.len()<3 || a.len()>66 { fail invalid("$name admite entre 1 y 64 argumentos.") }
+    let values: Vec<f64>=[]
+    let scalar=if sum { 0.0 } else { 1.0 }
+    for i in 2..a.len() {
+        let label="El argumento ${i-1} de $name"
+        if a[i] is .Table(_) {
+            let next=matrix_values(a[i],label)?
+            if values.is_empty() {
+                for v in next { values.push(if sum { scalar+v } else { scalar*v }) }
+            } else if sum {
+                if values.len()!=next.len() { fail invalid("En math.matrix_sum usa listas del mismo tamaño.") }
+                for k in 0..values.len() { values[k]+=next[k] }
+            } else {
+                values=matrix_product(values,next)?
+            }
+        } else {
+            let n=expect_number(a[i],label)?
+            if values.is_empty() { scalar=if sum { scalar+n } else { scalar*n } }
+            else { for v in mut values { v=if sum { v+n } else { v*n } } }
+        }
+    }
+    if values.is_empty() {
+        if !scalar.is_finite() { fail invalid("El resultado de $name no es finito.") }
+        return [.Num(scalar)]
+    }
+    matrix_output(values)?
+}
+
+priv fn matrix3(value: lua.Value,owner: str) -> Vec<f64> fails { lua.Error } {
+    let v=matrix_values(value,owner)?
+    if v.len()!=9 {
+        fail invalid("$owner necesita una matriz de 3 × 3 en una lista de 9 números. Se recibieron ${v.len()}.")
+    }
+    v
+}
+
+priv fn cofactors(a: [f64],op: str) -> Vec<lua.Value> fails { lua.Error } {
+    let co: Vec<f64>=[]
+    for i in 0u64..3 {
+        let r=((i+1)%3)*3
+        let s=((i+2)%3)*3
+        for j in 0u64..3 {
+            let x=(j+1)%3
+            let y=(j+2)%3
+            co.push(a[r+x]*a[s+y]-a[r+y]*a[s+x])
+        }
+    }
+    if op=="cof" { return matrix_output(co)? }
+    let det=a[0]*co[0]+a[1]*co[1]+a[2]*co[2]
+    if op=="det" { return [.Num(det)] }
+    let adj=transposed(co)
+    if op=="inv" {
+        if det==0.0 { return [.Nil] }
+        for v in mut adj { v/=det }
+    } else if op!="adj" { fail invalid("En math.matrix_cof indica det, adj o inv, o deja el segundo argumento vacío.") }
+    matrix_output(adj)?
+}
+
+priv fn matrix_drawing(a: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+    let points=coords(string_arg(a,2))?
+    let matrix: Vec<f64>=[1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0]
+    for i in 3..a.len() {
+        matrix=matrix_product(matrix,matrix3(a[i],"shape.matrix")?)?
+    }
+    let z=if matrix[2]==0.0 && matrix[5]==0.0 { 1.0 } else { 0.0 }
+    let path=""
+    for p in points {
+        let x=p.x*matrix[0]+p.y*matrix[3]+z*matrix[6]
+        let y=p.x*matrix[1]+p.y*matrix[4]+z*matrix[7]
+        if !x.is_finite() || !y.is_finite() || x.abs()>2147483647.0 || y.abs()>2147483647.0 {
+            fail invalid("Las coordenadas de shape.matrix están fuera de rango.")
+        }
+        add_point(mut path,p.cmd,x,y)
+    }
+    as_text(path)
+}
+
+priv fn matrix_color(a: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+    let color=normalize_color(string_arg(a,2),false)?
+    let rgb:Vec<f64>=[color_byte(color,6),color_byte(color,4),color_byte(color,2)]
+    for i in 3..a.len() {
+        rgb=matrix_product(rgb,matrix3(a[i],"color.matrix")?)?
+    }
+    for v in rgb {
+        if !v.is_finite() { fail invalid("Un canal de color.matrix no es finito.") }
+    }
+    as_text(bgr(rgb[0],rgb[1],rgb[2]))
+}
+
+priv fn translation(x: f64,y: f64) -> Vec<f64> {
+    [1.0,0.0,0.0,0.0,1.0,0.0,x,y,1.0]
+}
+
+priv fn affine(a: [lua.Value],op: str) -> Vec<lua.Value> fails { lua.Error } {
+    let name="math.matrix_$op"
+    let limit=if op=="ref" { 1u64 } else if op=="dis" || op=="fil" { 2u64 } else { 4u64 }
+    if a.len()>2+limit { fail invalid("$name admite como máximo $limit argumentos.") }
+    if op=="ref" {
+        let mode=if a.len()==2 || a[2] is .Nil { "xy" } else { string_arg(a,2) }
+        let data: Vec<f64>=match mode {
+            "x" => [1.0,0.0,0.0,0.0,-1.0,0.0,0.0,0.0,1.0],
+            "y" => [-1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0],
+            "o" => [-1.0,0.0,0.0,0.0,-1.0,0.0,0.0,0.0,1.0],
+            "xy" | "yx" | "y=x" => [0.0,1.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0],
+            _ => { fail invalid("Usa \"x\" o \"y\" para reflejar en un eje, \"o\" para el origen o \"xy\" para la diagonal en math.matrix_ref.") },
+        }
+        return matrix_output(data)?
+    }
+    if op=="fil" && a.len()>2 && a[2] is .Table(_) {
+        let pair=number_list(a[2],name,2)?
+        if pair.len()!=2 || a.len()>3 { fail invalid("Para ambos ejes usa math.matrix_fil({x, y}).") }
+        let x=pair[0]
+        let y=pair[1]
+        return matrix_output([1.0-x*y,y,0.0,-x,1.0,0.0,0.0,0.0,1.0])?
+    }
+    numeric_option(a,2,"El primer argumento de $name")?
+    if op=="dis" || op=="rat" { numeric_option(a,3,"El segundo argumento de $name")? }
+    if op=="dis" { return matrix_output(translation(arg(a,2),arg(a,3)))? }
+    let axis=if a.len()>3 && !(a[3] is .Nil) { string_arg(a,3) } else if op=="fil" { "x" } else { "z" }
+    if op=="fil" {
+        let n=arg(a,2)
+        if axis=="x" { return matrix_output([1.0,0.0,0.0,-n,1.0,0.0,0.0,0.0,1.0])? }
+        if axis=="y" { return matrix_output([1.0,n,0.0,0.0,1.0,0.0,0.0,0.0,1.0])? }
+        fail invalid("En math.matrix_fil usa el eje x o y.")
+    }
+    numeric_option(a,4,"El origen X de $name")?
+    numeric_option(a,5,"El origen Y de $name")?
+    let x=arg(a,4)
+    let y=arg(a,5)
+    let data:Vec<f64>=[]
+    if op=="rat" {
+        let sx=arg(a,2,1.0)
+        let sy=arg(a,3,sx)
+        data=[sx,0.0,0.0,0.0,sy,0.0,0.0,0.0,1.0]
+    } else {
+        let (c,s)=rotate_point(1.0,0.0,arg(a,2))
+        data=match axis {
+            "x" => [1.0,0.0,0.0,0.0,c,s,0.0,-s,c],
+            "y" => [c,0.0,s,0.0,1.0,0.0,-s,0.0,c],
+            "z" => [c,s,0.0,-s,c,0.0,0.0,0.0,1.0],
+            _ => { fail invalid("En math.matrix_rot usa el eje x, y o z.") },
+        }
+    }
+    if x==0.0 && y==0.0 { return matrix_output(data)? }
+    let around=matrix_product(translation(x,y),data)?
+    matrix_output(matrix_product(around,translation(-x,-y))?)?
+}
+
+
+pub fn matrix(a: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+    let op=string_arg(a,1)
+    if op=="rot" || op=="dis" || op=="ref" || op=="fil" || op=="rat" { return affine(a,op)? }
+    if op=="sum" || op=="mul" { return combine_matrices(a,op=="sum")? }
+    if a.len()<3 || a.len()>67 { fail invalid("Revisa el número de argumentos de la operación matricial.") }
+    if op=="shape" { return matrix_drawing(a)? }
+    if op=="color" { return matrix_color(a)? }
+    if a.len()>3 && (a.len()!=4 || op!="cof") { fail invalid("math.matrix_$op necesita una sola matriz.") }
+    if op=="trans" { return matrix_output(transposed(matrix_values(a[2],"math.matrix_trans")?))? }
+    let values=matrix3(a[2],"math.matrix_$op")?
+    let action=if op=="cof" && a.len()==4 && !(a[3] is .Nil) { string_arg(a,3) } else { op.clone() }
+    cofactors(values,action)?
+}
+
+pub fn matrix_helpers() -> str {
+    r#"
+do
+  for _,op in ipairs{'sum','mul','trans','cof','det','adj','inv','dis','rot','rat','ref','fil'} do
+    math['matrix_'..op]=function(...)
+      local n=select('#',...)
+      local args={...}
+      for i=1,n do args[i]=resolve(args[i]) end
+      return native('matrix',op,unpack(args,1,n))
+    end
+  end
+  local function apply(op,data,...)
+    data=resolve(data)
+    if type(data)=='table' and list_size(data,op..'.matrix')==0 then
+      error('La lista de '..op..'.matrix está vacía.')
+    end
+    local n=select('#',...)
+    local args={...}
+    for i=1,n do args[i]=resolve(args[i]) end
+    if n==1 and type(args[1])=='table' and type(args[1][1])=='table' then
+      args=args[1]
+      n=list_size(args,op..'.matrix')
+    end
+    if n>64 then error(op..'.matrix acepta hasta 64 matrices.') end
+    return mapped(data,function(v)
+      if type(v)~='string' then error(op..'.matrix necesita texto. Recibido '..received(v)..'.') end
+      return native('matrix',op,v,unpack(args,1,n))
+    end)
+  end
+  function color.matrix(value,...) return apply('color',color.ass(value),...) end
+  function shape.matrix(path,...) return apply('shape',path,...) end
+end
+"#
+}

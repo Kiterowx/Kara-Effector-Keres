@@ -1,0 +1,134 @@
+namespace kite
+
+pub struct Typeface {
+    pub font: str
+    pub weight: u64
+    pub italic: bool
+    pub underline: bool
+    pub strikeout: bool
+    pub size: f64
+    pub sx: f64
+    pub sy: f64
+    pub spacing: f64
+}
+
+pub fn typeface(l: Line) -> Typeface {
+    Typeface {
+        font:l.font.clone(),weight:if l.bold { 700u64 } else { 400u64 },italic:l.italic,
+        underline:l.underline,strikeout:l.strikeout,size:l.size,sx:l.sx,sy:l.sy,spacing:l.spacing,
+    }
+}
+
+priv fn font_value(label: str,raw: str,default_value: f64) -> f64 fails { lua.Error } {
+    if raw.is_empty() { return default_value }
+    let n=std.num.parse_f64(raw) ?? std.f64.NAN
+    if !n.is_finite() || n.abs()>100000.0 {
+        fail invalid("El valor de \\$label en el texto debe ser un número entre -100000 y 100000. Recibido \"${excerpt(raw,40)}\".")
+    }
+    n
+}
+
+priv fn flag(tag: str,raw: str,base: bool) -> bool fails { lua.Error } {
+    if raw.is_empty() { return base }
+    if raw=="0" { return false }
+    if raw=="1" || raw=="-1" { return true }
+    fail invalid("Usa 0 o 1 en \\$tag para desactivar o activar el atributo.")
+}
+
+pub fn Typeface.override(mut style: Typeface,l: Line,block: str) fails { lua.Error } {
+    let pos:u64=0
+    while pos<block.len() {
+        let start=block.find_from("\\",pos) ?? { break }
+        let key=start+1
+        let end=key
+        while end<block.len() && block.byte(end)!='\\' {
+            if block.byte(end)=='(' { end=closing(block,end)?+1 }
+            else { end+=1 }
+        }
+        pos=end
+        if key==end { continue }
+        let body=block[key..end].trim_end()
+        if body.starts_with("r") { style=typeface(l); continue }
+        if body.starts_with("fn") {
+            let family=body[2..body.len()].trim()
+            if family.len()>512 { fail invalid("El nombre de la fuente supera 512 bytes.") }
+            style.font=if family.is_empty() { l.font.clone() } else { family.clone() }
+            continue
+        }
+        let i:u64=0
+        while i<body.len() && letter(body.byte(i)) { i+=1 }
+        if i==0 { continue }
+        let tag=body[0..i].clone()
+        let raw=body[i..body.len()].trim()
+        if tag=="b" {
+            let weight=font_value(tag,raw,if l.bold { 1.0 } else { 0.0 })?
+            if weight==0.0 { style.weight=400 }
+            else if weight==1.0 || weight== -1.0 { style.weight=700 }
+            else if weight>=100.0 && weight<=1000.0 && weight.floor()==weight { style.weight=weight.to_u64() }
+            else { fail invalid("Usa 0, 1 o un peso entre 100 y 1000 en \\b.") }
+        } else if tag=="i" { style.italic=flag(tag,raw,l.italic)? }
+        else if tag=="u" { style.underline=flag(tag,raw,l.underline)? }
+        else if tag=="s" { style.strikeout=flag(tag,raw,l.strikeout)? }
+        else if tag=="fs" {
+            let n=font_value(tag,raw,l.size)?
+            style.size=if raw.starts_with("+") || raw.starts_with("-") { style.size*(1.0+n/10.0) } else { n }
+            if style.size<=0.0 || style.size>100000.0 { fail invalid("El tamaño de la fuente debe ser positivo y no superar 100000.") }
+        } else if tag=="fscx" || tag=="fscy" {
+            let v=font_value(tag,raw,if tag=="fscx" { l.sx } else { l.sy })?
+            if v<0.0 { fail invalid("La escala de \\$tag no puede ser negativa.") }
+            if tag=="fscx" { style.sx=v } else { style.sy=v }
+        } else if tag=="fsp" { style.spacing=font_value(tag,raw,l.spacing)? }
+    }
+}
+
+pub struct Rules {
+    priv active: bool = false
+    priv underline: bool = false
+    priv strikeout: bool = false
+    priv top: f64 = 0.0
+    priv middle: f64 = 0.0
+    priv thickness: f64 = 0.0
+    priv weight: f64 = 0.0
+    priv left: f64 = 0.0
+    priv right: f64 = 0.0
+    priv ink_left: f64 = 2147483647.0
+    priv ink_right: f64 = -2147483647.0
+}
+
+pub fn Rules.extend(mut rules: Rules,style: Typeface,m: FontMetrics,x: f64,advance: f64,baseline: f64,scale: f64,ink: Box) {
+    if !rules.active {
+        rules.active=true
+        rules.left=x
+        rules.top=baseline-m.underline*scale
+        rules.middle=baseline-m.strike*scale
+        rules.thickness=m.thickness*scale
+        rules.weight=m.weight*scale
+        rules.underline=style.underline
+        rules.strikeout=style.strikeout
+    }
+    rules.right=x+advance
+    if ink.w>0.0 {
+        rules.ink_left=rules.ink_left.min(x+ink.left)
+        rules.ink_right=rules.ink_right.max(x+ink.left+ink.w)
+    }
+}
+
+priv fn text_rule(mut path: str,x: f64,right: f64,top: f64,thickness: f64) {
+    if right<=x { return }
+    let bottom=top+thickness.max(0.01)
+    add_point(mut path,"m",x,top)
+    add_point(mut path,"l",right,top)
+    add_point(mut path,"",right,bottom)
+    add_point(mut path,"",x,bottom)
+}
+
+pub fn Rules.flush(mut rules: Rules,mut path: str) {
+    if !rules.active { return }
+    if rules.underline {
+        text_rule(mut path,rules.left.min(rules.ink_left),rules.right.max(rules.ink_right),rules.top,rules.thickness)
+    }
+    if rules.strikeout {
+        text_rule(mut path,rules.ink_left,rules.ink_right,rules.middle,rules.weight)
+    }
+    rules=Rules {}
+}

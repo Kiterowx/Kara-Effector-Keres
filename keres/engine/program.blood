@@ -1,0 +1,240 @@
+namespace kite
+
+pub struct Program {
+    pub constants: Map<str,f64> = []
+    pub vm: Option<lua.Vm> = .None
+    pub ticks: u64 = 0
+    pub field: u64 = 0
+    pub line: u64 = 0
+    pub part: u64 = 0
+    pub tag_cache: Map<str,str> = []
+}
+
+pub fn Program.new(fx: Effect,job: Job,mut library: Option<lua.Chunk>) -> Program fails { lua.Error } {
+    let limits=lua.Limits { max_steps: 4_000_000, max_depth: 96, max_mem_bytes: 67108864 }
+    let vm=lua.Vm.with_limits(limits)?
+    vm.set_seed(job.seed)
+    vm.register_fn("native")?
+    vm.set_global("shape",drawings())?
+    vm.set_global("ratio",.Num(job.width/1280.0))?
+    vm.set_global("frame_dur",.Num(job.frame))?
+    vm.set_global("xres",.Num(job.width))?
+    vm.set_global("yres",.Num(job.height))?
+    if library.is_none() { library=.Some(lua.compile(bindings(),limits)?) }
+    if library is .Some(code) { let _=vm.run(code)? }
+    let source = formula(fx)?
+    try { let _ = vm.eval(source)? } catch {
+        lua.Error { kind: .Syntax,message } => fail compile_failure(fx,source,message),
+        lua.Error { kind,message } => fail lua.Error { kind: kind, message: message },
+    }
+    Program { vm: .Some(move vm) }
+}
+
+pub fn Program.take_vm(mut p: Program) -> lua.Vm fails { lua.Error } {
+    let .Some(vm) = p.vm.take() else { fail invalid("La expresión requiere el intérprete de efectos.") }
+    vm
+}
+
+pub fn Program.collect(mut p: Program) fails { lua.Error } {
+    let vm = p.take_vm()?
+    vm.collect()
+    p.vm = .Some(move vm)
+}
+
+pub fn Program.call(mut p: Program,name: str, args: [lua.Value]) -> lua.Value needs { lua.Host } fails { lua.Error } {
+    let vm = p.take_vm()?
+    let value = try { vm.call_with_host(name,args)? } catch {
+        lua.Error { kind,message } => {
+            if p.field == 0 {
+                let marker = vm.get_global("_ke") ?? .Nil
+                p.field = numeric(marker).clamp(0.0,31.0).to_u64()
+                if p.field == 31 {
+                    let row = vm.get_global("_ke_line") ?? .Nil
+                    p.line = numeric(row).clamp(0.0,262144.0).to_u64()
+                    p.part = numeric(vm.get_global("_ke_part") ?? .Nil).clamp(0.0,262144.0).to_u64()
+                }
+            }
+            p.vm = .Some(move vm)
+            fail lua.Error { kind: kind, message: message }
+        },
+    }
+    p.vm = .Some(move vm)
+    value
+}
+
+priv fn limited(x: f64) -> u64 fails { lua.Error } {
+    if !x.is_finite() || x > 100000.0 || x < 0.0 {
+        fail invalid("El número de repeticiones debe estar entre 0 y 100 000.")
+    }
+    x.ceil().to_u64()
+}
+
+priv fn axis(job: Job, l: Line, d: Layout, fx: Effect, u: Unit) -> (f64,f64) {
+    if !fx.vertical {
+        if fx.reverse { return (d.full.cx()*2.0-u.cx(),u.cy()) }
+        return (u.cx(),u.cy())
+    }
+    let col = (d.align-1)%3
+    let row = (d.align-1)/3
+    let x = if col == 0 { l.margins[0]+l.height*0.5 } else if col == 1 {
+        (job.width+l.margins[0]-l.margins[1])*0.5
+    } else { job.width-l.margins[1]-l.height*0.5 }
+    let i = if fx.reverse { u.n+1-u.i } else { u.i }
+    let offset = i.to_f64()-1.0-(u.n-1).to_f64()*(2-row).to_f64()*0.5
+    (x, d.full.cy()+l.height*offset*0.9)
+}
+
+pub fn progress(i: u64,n: u64,sub: f64) -> f64 {
+    if n <= 1 { return sub }
+    ((i-1).to_f64()+sub)/((n-1).to_f64()+sub)
+}
+
+priv fn decode_event(v: lua.Value) -> Event fails { lua.Error } {
+    if !(v is .Table(_)) { fail invalid("La fórmula no devolvió un evento.") }
+    check_numbers(v)?
+    let position = if num_at(v,11) >= 2.0 {
+        if at(v,9).is_some() { 3u64 } else { 2u64 }
+    } else { num_at(v,11).to_u64() }
+    let size = if at(v,12).is_some() {
+        let w = num_at(v,12)
+        let h = num_at(v,13,w)
+        if !w.is_finite() || !h.is_finite() || w.abs() > 2147483647.0 || h.abs() > 2147483647.0 {
+            fail invalid("La escala del efecto está fuera de rango.")
+        }
+        "\\fscx${number(w)}\\fscy${number(h)}"
+    } else { "" }
+    Event {
+        start: num_at(v,1,std.f64.NAN), stop: num_at(v,2,std.f64.NAN),
+        layer: num_at(v,3), align: num_at(v,4),
+        x: num_at(v,5), y: num_at(v,6), x2: num_at(v,7), y2: num_at(v,8),
+        t1: num_at(v,9), t2: num_at(v,10,num_at(v,2)-num_at(v,1)), position: position,
+        size: move size, text: text_at(v,14), tags: text_at(v,15),
+        actor: text_at(v,18), effect: text_at(v,19), note: text_at(v,20)
+    }
+}
+
+priv fn Program.step(mut p: Program) fails { lua.Error } {
+    if p.ticks>=2000000 { fail invalid("La fase supera dos millones de iteraciones.") }
+    if p.ticks>0 && p.ticks%96==0 { p.collect()? }
+    p.ticks+=1
+}
+
+pub fn Program.run(mut p: Program, mut out: Output, job: Job, fx: Effect, l: Line, d: Layout, units: Vec<Unit>) needs { lua.Host } fails { lua.Error } {
+    let vm = p.take_vm()?
+    bind_line(mut vm,job,fx,l,d,out,units)?
+    p.vm = .Some(move vm)
+    let tags = tag_scope(l,job,fx)
+    let kind = if fx.template.contains("Word") { "word" } else if fx.template.contains("Char") { "char" }
+        else if fx.template=="Line" || fx.template=="Translation Line" { "line" }
+        else if fx.template=="Furi" { "furi" } else { "syl" }
+    let template = fx.template.starts_with("Template Line")
+    let joined: Vec<Event> = []
+    let pending: u64 = 0
+    let cursor: Vec<u64> = []
+    let offset:u64=0
+    for u in units {
+        let position=if template { d.full.text.find_from(u.text,offset) ?? d.full.text.len() } else { 0u64 }
+        if template && position<d.full.text.len() { offset=position+u.text.len() }
+        out.unit = u.i
+        out.iteration = 0
+        out.repetition = 0
+        let pass: u64 = 0
+        let (x,y) = axis(job,l,d,fx,u)
+        let _ = p.call("_unit",[.Table(u.fields()),.Num((u.syl+1).to_f64()),.Num((u.word+1).to_f64()),lua.Value.from_str(kind),.Num(x),.Num(y)])?
+        let rep: u64 = 1
+        let reps: u64 = 1
+        while rep <= reps {
+            p.step()?
+            out.repetition = rep
+            out.iteration = 0
+            let counts = p.call("_setup",[.Num(rep.to_f64()),.Num(reps.to_f64())])?
+            p.field = 27
+            let total = limited(num_at(counts,1,1.0))?
+            reps = limited(num_at(counts,2,1.0))?
+            p.field = 0
+            if num_at(counts,3)==1.0 || total==0 || reps==0 {
+                if total==0 || reps==0 { out.omissions.zero+=1 }
+                else { out.omissions.filtered+=1 }
+                rep+=1
+                continue
+            }
+            if !template && total==1 && reps==1 && !fx.fun_x.is_empty() && p.trace_unit(mut out,job,fx,l,d,u)? { break }
+            let j: u64 = 1
+            while j <= total {
+                if j>1 { p.step()? }
+                out.iteration = if total > 1 || j > 1 { j } else { 0u64 }
+                let m = if total > 1 { (j-1).to_f64()/(total-1).to_f64() } else { 0.0 }
+                let m1 = progress(u.i,u.n,m)
+                let m2 = progress(out.source,job.lines.len(),m1)
+                let v = p.call("_params",[.Num(j.to_f64()),.Num(total.to_f64()),.Num(m),.Num(m1),.Num(m2)])?
+                check_numbers(v)?
+                let cx = num_at(v,1,u.cx()) + (x-u.cx()) + num_at(v,3,1.0)*num_at(v,5)
+                let cy = num_at(v,2,u.cy()) + (y-u.cy()) + num_at(v,4,1.0)*num_at(v,6)
+                let r = p.call("_motion",[.Num(cx),.Num(cy)])?
+                p.field = 27
+                total = limited(num_at(r,16,total.to_f64()))?
+                reps = limited(num_at(r,17,reps.to_f64()))?
+                p.field = 0
+                if num_at(r,21) == 1.0 {
+                    out.omissions.filtered+=1
+                    break
+                }
+                if total == 0 || reps == 0 {
+                    if j == 1 { out.omissions.zero += 1 }
+                    break
+                }
+                let event = decode_event(r)?
+                tags.duration = event.stop-event.start
+                tags.offset = l.start.to_f64()+u.start-event.start
+                tags.unit_time = u.dur()
+                tags.step = m
+                tags.line_step = m1
+                tags.begin = (j-1).to_f64()/total.to_f64().max(1.0)
+                tags.end = j.to_f64()/total.to_f64().max(1.0)
+                tags.x = cx
+                tags.y = cy
+                p.field = 30
+                if !event.tags.is_empty() { event.tags = p.expand(tags,event.tags,false,0)? }
+                p.field = 29
+                if event.text.contains("{\\") && !fx.template.starts_with("Convert to ") && fx.result != "line.raw" { event.text = p.returned(tags,event.text)? }
+                if event.text.starts_with("m ") && event.text.contains("r") { event.text = resolve_drawing(event.text,tags.ratio) }
+                p.field = 0
+                if template {
+                    if pass == joined.len() {
+                        let base = event.clone()
+                        base.text = ""
+                        p.field = 30
+                        base.tags = p.expand(tags,show_value(p.call("_prefix",[])?),false,0)?
+                        p.field = 0
+                        pending += base.tags.len()+base.actor.len()+base.note.len()+base.effect.len()+d.full.text.len()+256
+                        joined.push(move base)
+                        cursor.push(0)
+                    }
+                    pending += event.tags.len()+2
+                    if event.text.len()>u.text.len() { pending+=event.text.len()-u.text.len() }
+                    if pending+out.records.len() > 134217728 { fail invalid("Las plantillas superan 128 MiB.") }
+                    let text = d.full.text
+                    if position < text.len() {
+                        if joined[pass].text.len()+event.tags.len()+event.text.len()+position-cursor[pass]+2>2097152 {
+                            fail invalid("La plantilla supera 2 MiB.")
+                        }
+                        joined[pass].text.push(text[cursor[pass]..position])
+                        if !event.tags.is_empty() { joined[pass].text.push("{${event.tags}}") }
+                        joined[pass].text.push(event.text)
+                        cursor[pass] = offset
+                    }
+                    pass += 1
+                } else if event.tags.contains("\\movevc(") {
+                    out.move_clip(job,fx,u,d,event)?
+                } else { out.emit(job,fx,u,d,event)? }
+                j += 1
+            }
+            rep += 1
+        }
+    }
+    for i in 0..joined.len() {
+        joined[i].text.push(d.full.text[cursor[i]..d.full.text.len()])
+        out.emit(job,fx,d.full,d,joined[i])?
+    }
+    if p.ticks > 0 && p.ticks%96 < units.len() { p.collect()? }
+}

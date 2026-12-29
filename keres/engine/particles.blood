@@ -1,0 +1,115 @@
+namespace kite
+
+pub struct Particles {
+    pub mode: u64
+    pub path: str
+    pub sample: f64
+}
+
+pub struct ParticleBatch {
+    pub dots: lua.Value = .Nil
+    priv curve: Vec<Point> = []
+}
+
+
+pub fn bind_parameters(source: str,values: Map<str,str>) -> str {
+    if values.is_empty() { return source.clone() }
+    let out=""
+    let i:u64=0
+    let copied:u64=0
+    while i<source.len() {
+        if !letter(source.byte(i)) { i+=1; continue }
+        let start=i
+        i+=1
+        while i<source.len() && (letter(source.byte(i)) || digit(source.byte(i))) { i+=1 }
+        if start>0 && (source.byte(start-1)=='.' || source.byte(start-1)=='\\' || digit(source.byte(start-1))) { continue }
+        if values.get_view(source[start..i]) is .Some(v) {
+            out.push(source[copied..start])
+            out.push(v)
+            copied=i
+        }
+    }
+    out.push(source[copied..source.len()])
+    out
+}
+
+pub fn particle_plan(expr: str,unit: str) -> Option<Particles> {
+    let start=expr.find("(") ?? { return .None }
+    let name=expr[0..start].trim()
+    if name!="text.particles" && name!="text.to_pixels" || !expr.ends_with(")") { return .None }
+    let args=expr[start+1..expr.len()-1].trim()
+    if args.ends_with(",") { return .None }
+    let parts=arguments(args)
+    let sampling=name=="text.particles"
+    if sampling && parts.len()!=4 || !sampling && (parts.is_empty() || parts.len()>3) { return .None }
+    if parts[0]!="$unit.text" && parts[0]!="$unit.text_stripped" { return .None }
+    let mode=if parts.len()>=2 { std.num.parse_u64(parts[1]) ?? { return .None } } else { 1u64 }
+    if mode!=1 && mode!=5 { return .None }
+    let sample=if sampling { std.num.parse_f64(parts[3]) ?? { return .None } } else { 0.0 }
+    if sampling && (sample<=0.0 || !sample.is_finite() || sample>2147483647.0) { return .None }
+    let target=if parts.len()>=3 { parts[2].clone() } else { "shape.pixel" }
+    if !target.starts_with("shape.") { return .None }
+    let path=named_shape(target) ?? { return .None }
+    if path.is_empty() || path.contains("{") || (mode==1 && target=="shape.pixel") { return .None }
+    .Some(Particles { mode:mode,path:move path,sample:sample })
+}
+
+pub fn Particles.prepare(plan: Particles,text: str,ratio: f64,mut rng: std.rand.Rng) -> ParticleBatch needs { lua.Host } fails { lua.Error } {
+    let end=text.len()
+    while end>0 && text.byte(end-1)==' ' { end-=1 }
+    let shape=lua.Host.call("native",[lua.Value.from_str("outline"),lua.Value.from_str(text[0..end])])?
+    let seed=if plan.sample>0.0 { random_unit(mut rng) } else { 0.0 }
+    let body=string_arg(shape,0)
+    let values=pixels([.Nil,lua.Value.from_str(body),lua.Value.from_str("fill"),.Num(1.0),.Num(plan.sample),.Num(seed)])?
+    let dots=values.pop() ?? lua.Value.Nil
+    let curve:Vec<Point>=[]
+    if plan.mode==5 {
+        let bounds=RandomRange { paired:true,signed:true,factor:ratio }
+        for _i in 0..5 {
+            let x=bounds.draw(mut rng,20.0,50.0)
+            let y=bounds.draw(mut rng,20.0,50.0)
+            curve.push(Point { x:x,y:y })
+        }
+    }
+    ParticleBatch { dots:move dots,curve:move curve }
+}
+
+pub fn Particles.render(plan: Particles,batch: ParticleBatch,i: u64,e: Event,u: Unit,x: f64,y: f64,ratio: f64,mut rng: std.rand.Rng) -> str {
+    let dx=e.x-u.width*0.5-0.5+num_at(batch.dots,i*3+1)
+    let dy=e.y-u.height*0.5-0.5+num_at(batch.dots,i*3+2)
+    let alpha=hex_byte(num_at(batch.dots,i*3+3).to_u64())
+    let position=if plan.mode==5 {
+        let t=(101.0*random_unit(mut rng)).floor()/100.0
+        let point=bezier(batch.curve,t)
+        let spread=RandomRange { signed:true,factor:ratio }
+        let tx=x+(point.x+spread.draw(mut rng,6.0))
+        let ty=y+(point.y+spread.draw(mut rng,6.0))
+        particle_move(dx,dy,tx,ty)
+    } else {
+        let sx=dx+x-e.x
+        let sy=dy+y-e.y
+        if e.position==1 { "\\pos(${number(sx)},${number(sy)})" } else {
+            let t1=if e.position==3 { e.t1 } else { 0.0 }
+            let t2=if e.position==3 { e.t2 } else { e.stop-e.start }
+            timed_move(sx,sy,dx+e.x2-e.x,dy+e.y2-e.y,t1,t2)
+        }
+    }
+    let defaults=particle_defaults(e.tags,plan.mode==5)
+    "{$position\\1a&H$alpha&$defaults\\p1}${plan.path}"
+}
+
+pub fn timed_move(x: f64,y: f64,tx: f64,ty: f64,start: f64,stop: f64) -> str {
+    "\\move(${number(x)},${number(y)},${number(tx)},${number(ty)},${number(start)},${number(stop)})"
+}
+
+pub fn particle_move(x: f64,y: f64,tx: f64,ty: f64) -> str {
+    "\\move(${number(x)},${number(y)},${number(tx)},${number(ty)})"
+}
+
+pub fn particle_defaults(tags: str,moving: bool) -> str {
+    let defaults=""
+    if !tags.contains("\\bs") && !tags.contains("\\bord") && !tags.contains("\\xbord") && !tags.contains("\\ybord") { defaults.push("\\bord0") }
+    if !tags.contains("\\bs") && !tags.contains("\\shad") && !tags.contains("\\xshad") && !tags.contains("\\yshad") { defaults.push("\\shad0") }
+    if moving && !tags.contains("\\fad") { defaults.push("\\fad(0,200)") }
+    defaults
+}

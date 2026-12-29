@@ -1,0 +1,108 @@
+namespace kite
+
+pub struct FaceName {
+    pub offset: u64
+    pub aliases: Vec<str>
+    pub weight: u64
+    pub italic: bool
+}
+
+pub fn normalized(name: str) -> str {
+    let bytes: Vec<u8> = []
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c >= 'A' && c <= 'Z' { bytes.push(c+32) }
+        else if digit(c) || c >= 128 || c >= 'a' && c <= 'z' { bytes.push(c) }
+    }
+    std.text.from_utf8(bytes) ?? ""
+}
+
+priv fn utf16(bytes: [u8]) -> str {
+    let text = ""
+    let i: u64 = 0
+    while i+1 < bytes.len() {
+        let c = u16be(bytes,i)
+        i += 2
+        if c >= 0xd800 && c <= 0xdbff {
+            let low = u16be(bytes,i)
+            if low < 0xdc00 || low > 0xdfff { return "" }
+            c = 0x10000+(c-0xd800)*1024+low-0xdc00
+            i += 2
+        } else if c >= 0xdc00 && c <= 0xdfff { return "" }
+        std.text.push_scalar(mut text,c.to_u32())
+    }
+    text
+}
+
+priv fn aliases(d: [u8]) -> Vec<str> {
+    let names: Vec<str> = []
+    let count = u16be(d,2)
+    let start = u16be(d,4)
+    if count>4096 || 6+count*12>d.len() { return names }
+    for k in 0..count {
+        let pos = 6+12*k
+        let platform = u16be(d,pos)
+        let id = u16be(d,pos+6)
+        if id!=1 && id!=4 && id!=6 && id!=16 { continue }
+        let len = u16be(d,pos+8)
+        let a = start+u16be(d,pos+10)
+        if len==0 || len>512 || a+len>d.len() { continue }
+        let bytes = d[a..a+len]
+        let name = if platform==0 || platform==3 { utf16(bytes) }
+            else if platform==1 { std.text.from_utf8_slice(bytes) ?? "" }
+            else { continue }
+        let key = normalized(name)
+        if key.is_empty() || names.contains(key) { continue }
+        names.push(move key)
+        if names.len()>=24 { break }
+    }
+    names
+}
+
+priv fn metadata(fd: std.os.Fd,offset: u64) -> Option<FaceName> needs { std.sys.Fs } {
+    let header = std.sys.Fs.read_exact_at(fd,offset,12) ?? { return .None }
+    let count = u16be(header,4)
+    if count == 0 || count > 512 { return .None }
+    let tables = std.sys.Fs.read_exact_at(fd,offset+12,count*16) ?? { return .None }
+    let names: Vec<str> = []
+    let weight: u64 = 400
+    let italic = false
+    for k in 0..count {
+        let tag = u32be(tables,16*k)
+        let pos = u32be(tables,16*k+8)
+        let size = u32be(tables,16*k+12)
+        if tag == 0x6e616d65 && size >= 6 && size <= 262144 {
+            let data = std.sys.Fs.read_exact_at(fd,pos,size) ?? { return .None }
+            names = aliases(data)
+        } else if tag == 0x4f532f32 && size >= 64 {
+            let data = std.sys.Fs.read_exact_at(fd,pos,64) ?? { continue }
+            weight = u16be(data,4)
+            italic = u16be(data,62) & 513 != 0
+        }
+    }
+    if names.is_empty() { return .None }
+    .Some(FaceName { offset:offset,aliases:move names,weight:weight,italic:italic })
+}
+
+pub fn font_names(path: str) -> Vec<FaceName> needs { std.sys.Fs } {
+    let names: Vec<FaceName> = []
+    let fd = std.sys.Fs.open(path,.Read) ?? { return names }
+    defer std.sys.Fs.close_quiet(move fd)
+    let header = std.sys.Fs.read_exact_at(fd,0,12) ?? { return names }
+    if u32be(header,0) == 0x74746366 {
+        let n = u32be(header,8)
+        if n == 0 || n > 96 { return names }
+        let offsets = std.sys.Fs.read_exact_at(fd,12,n*4) ?? { return names }
+        for k in 0..n {
+            if metadata(fd,u32be(offsets,k*4)) is .Some(row) { names.push(move row) }
+        }
+    } else if metadata(fd,0) is .Some(row) { names.push(move row) }
+    names
+}
+
+pub fn FaceName.rank(t: FaceName,family: str,l: Typeface) -> u64 {
+    if !t.aliases.contains(family) { return 0 }
+    let goal = l.weight.to_f64()
+    let distance = (t.weight.to_f64()-goal).abs().min(999.0).to_u64()
+    (if t.italic == l.italic { 2100u64 } else { 1100u64 })-distance
+}

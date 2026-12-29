@@ -1,0 +1,2220 @@
+namespace kite
+
+pub fn bindings() -> str {
+    std.text.join([r#"
+text,tag,color,alpha,graph,aegisub,recall,temp,var={},{},{},{},{},{},{},{},{}
+sin,cos,tan,asin,acos,atan,atan2,pi=math.sin,math.cos,math.tan,math.asin,math.acos,math.atan,math.atan2,math.pi
+abs,rad,deg,floor,ceil,sqrt,format=math.abs,math.rad,math.deg,math.floor,math.ceil,math.sqrt,string.format
+setmetatable(_G,{__index=function(t,key) rawset(t,'_ke_missing',key) end})
+local function resolve(v) if type(v)=='function' then return v() end return v end
+local function received(v)
+  local t=type(v)
+  if t=='string' then return '"'..v:sub(1,60)..'"' end
+  if t=='table' then return 'una tabla' end
+  if t=='function' then return 'una función' end
+  return tostring(v)
+end
+local function finite(v,label)
+  local n=tonumber(v)
+  if not n or n~=n or abs(n)>2147483647 then error(label..' debe ser un número finito. Recibido '..received(v)..'.') end
+  return n
+end
+function remember(k,v) recall[k]=v return v end
+function set_temp(k,v) temp[k]=v return v end
+function string.replace(input,...)
+  if type(input)=='table' then
+    local t={} for k,v in pairs(input) do t[k]=string.replace(v,...) end return t
+  end
+  local args={...}
+  if type(args[1])=='table' then args=args[1] end
+  local n=#args
+  if n==0 then return input end
+  local value=n>1 and args[n] or ''
+  local result=input or ''
+  local pattern=''
+  for i=1,math.max(1,n-1) do
+    pattern=pattern..args[i]
+    local updated,count=(input or ''):gsub(pattern,value)
+    if count==0 then break end
+    result=updated
+  end
+  return result
+end
+function math.round(n,d)
+  if type(n)=='table' then local t={} for k,v in pairs(n) do t[k]=math.round(v,d) end return t end
+  local m=10^(d or 0) return floor(n*m+0.5)/m
+end
+function math.R(a,b)
+  a,b=resolve(a),resolve(b)
+  if a==nil then return math.round(math.random(),4) end
+  a=finite(a,'El primer límite de math.R')
+  if b~=nil then b=finite(b,'El segundo límite de math.R') end
+  if b==nil then if a==0 then return 0 end a,b=1,a end
+  a,b=math.round(a),math.round(b)
+  return math.min(a,b)+floor(math.random()*(abs(a-b)+1))
+end
+function R(a,b,step)
+  a,b,step=resolve(a),resolve(b),resolve(step)
+  if step==nil then step=1 end
+  step=abs(finite(step,'El paso de R'))
+  if a==nil or b==nil then return math.R(a,b) end
+  a=finite(a,'El primer límite de R')
+  b=finite(b,'El segundo límite de R')
+  if a>b then a,b=b,a end
+  if step==0 then step=1 end
+  return math.min(b,a+math.R(0,(b-a)/step)*step)
+end
+for _,name in ipairs{'s','r','d','c','m','rs','sr','ds','cs','ms','dr','cr','mr','drs','crs','mrs'} do
+  local k=name:find('d') and 10 or name:find('c') and 100 or name:find('m') and 1000 or 1
+  local sign=name:find('s')
+  local scale=name:find('r')
+  local function random(a,b,step)
+    a,b,step=resolve(a),resolve(b),resolve(step)
+    if name=='r' then return R(a and a*ratio,b and b*ratio,step) end
+    local x=R(a and a*k,b and b*k,step and step*k)/k
+    return x*(scale and ratio or 1)*(sign and (-1)^R(2) or 1)
+  end
+  _G['R'..name],math['R'..name]=random,random
+end
+function math.Rfake(a,b,counter)
+  if type(a)=='function' then a=a() end
+  if type(b)=='function' then b=b() end
+  if type(counter)=='function' then counter=counter() end
+  if not b then a,b=1,a end
+  a,b=math.round(a),math.round(b)
+  local key=math.round(val_left-(val_i+3)^2+(counter or val_i)*line.i^2)
+  return math.min(a,b)+key%(abs(a-b)+1)
+end
+Rf=math.Rfake
+function math.Re(t)
+  t=resolve(t) or {1}
+  local keys={}
+  for k in pairs(t) do keys[#keys+1]=k end
+  if #keys==0 then error('Se requiere una tabla con al menos un elemento.') end
+  return t[keys[R(#keys)]]
+end
+Re=math.Re
+local random_modes={line=true,word=true,syl=true,furi=true,roma=true,hira=true,kata=true,char=true,loop=true,replay=true,time=true}
+local function check_mode(mode)
+  if mode~=nil and mode~=false and not random_modes[mode] then
+    error('Valor de random_mode desconocido. Recibido '..received(mode)..'. Usa line, word, syl, furi, roma, hira, kata, char, loop, replay o time.')
+  end
+end
+local function random_scope(mode)
+  check_mode(mode)
+  local item=unit
+  if mode=='line' then item=line
+  elseif mode=='word' then item=word
+  elseif mode=='syl' then item=syl
+  elseif mode=='char' then item=char
+  elseif mode=='furi' then item=furi
+  elseif mode=='roma' or mode=='hira' or mode=='kata' then item=syl end
+  local a,b,i=item.left,item.right,item.i
+  if mode=='loop' then a,b,i=a-3*j,b+j,i-j
+  elseif mode=='replay' then a,b,i=a-3*j+J,b+j-4*J,i-j+7*J
+  elseif mode=='time' then a,b,i=10,20,30 end
+  return {a,b,i,random_loop and j or 0}
+end
+function math.Rfake2(a,b,c,d,mode)
+  a,b,c,d=resolve(a),resolve(b),resolve(c),resolve(d)
+  if a~=nil then a=finite(a,'El primer límite de Rf2') end
+  if b~=nil then b=finite(b,'El segundo límite de Rf2') end
+  if c~=nil then c=finite(c,'El primer contador de Rf2') end
+  if d~=nil then d=finite(d,'El segundo contador de Rf2') end
+  return native('rf2',random_scope(mode),a,b,c,d)
+end
+Rf2=math.Rfake2
+function math.Rredefine(a,b,step,c,d)
+  if random_mode then return Rf2(a,b,c,d,random_mode) end
+  return R(a,b,step)
+end
+Rrd=math.Rredefine
+function tag.only(test,...)
+  if type(test)=='function' then test=test() end
+  local t={...} if type(t[1])=='table' then t=t[1] end
+  if type(test)=='table' then
+    for i,v in ipairs(test) do if v then return t[i] end end
+    return t[#test+1] or (type(t[#t])=='number' and 0 or '')
+  end
+  if test then return t[1] end
+  return t[2] or (type(t[1])=='number' and 0 or '')
+end
+function _ke_argument(value,key)
+  if value==nil and (rawget(_G,'_ke_missing')==key or key:find('.',1,true)) then
+    error('Falta el argumento "'..key..'" (nil).')
+  end
+  return value
+end
+function _ke_number(v)
+  local n=tonumber(v)
+  if not n then
+    if v==nil then error('Se esperaba un número y se recibió nil. Revisa el nombre de la variable.') end
+    error('Se esperaba un número y se recibió '..received(v)..'.')
+  end
+  if n~=n or n>2147483647 or n< -2147483647 then
+    error('Se esperaba un número finito entre -2147483647 y 2147483647.')
+  end
+  if _ke==22 and (n<1 or n>9 or n~=floor(n)) then
+    error('La alineación debe ser un entero del 1 al 9. Recibido '..n..'.')
+  elseif _ke==23 and (n<0 or n~=floor(n)) then
+    error('La capa debe ser un entero mayor o igual a 0. Recibido '..n..'.')
+  elseif _ke==28 and n<0 then
+    error('El tamaño debe ser mayor o igual a 0. Recibido '..n..'.')
+  elseif _ke==27 and (n<0 or n>100000) then
+    error('El número de repeticiones debe estar entre 0 y 100 000. Recibido '..n..'.')
+  end
+  return n
+end
+function _ke_numbers(count,limit,t)
+  if count>limit or #t>limit then
+    if limit==1 then error('Se esperaba un solo número.') end
+    error('Se admiten como máximo '..limit..' valores separados por comas.')
+  end
+  for k=1,math.max(count,#t) do
+    if t[k]==nil and count>1 then error('Falta el valor '..k..' (nil). Revisa el nombre de la variable.') end
+    t[k]=_ke_number(t[k])
+  end
+  return t
+end
+function _ke_text(v)
+  local kind=type(v)
+  if kind=='string' then return v end
+  if kind=='number' then
+    if v~=v or v==math.huge or v==-math.huge then error('El resultado no es un número finito.') end
+    return tostring(v)
+  end
+  if v==nil then error('Se esperaba texto y se recibió nil. Comprueba el nombre de la variable o propiedad.') end
+  error('Se esperaba texto y se recibió '..received(v)..'.')
+end
+function _ke_tags(t,count)
+  for k=1,math.max(count,#t) do t[k]=_ke_text(t[k]) end
+  return t
+end
+local function repetitions(n)
+  if n==nil then return 1 end
+  if type(n)~='number' or n~=n or n<0 or n>100000 then
+    error('El número de repeticiones debe estar entre 0 y 100 000. Recibido '..received(n)..'.')
+  end
+  return ceil(n)
+end
+local configured_loops
+function maxloop(v,h,q,...)
+  if select('#',...)>0 then error('maxloop admite hasta tres cantidades.') end
+  fx.loop_v,fx.loop_h,fx.loop_3=repetitions(v),repetitions(h),repetitions(q)
+  maxj=fx.loop_v*fx.loop_h*fx.loop_3
+  if maxj>100000 then error('El producto de los bucles supera 100 000 repeticiones.') end
+  fx.maxloop_fx=maxj
+  configured_loops=true
+  return ''
+end
+function replay(...)
+  local n=select('#',...)
+  local count=...
+  if n>1 or n==1 and count==nil then error('replay necesita un número de repeticiones.') end
+  maxJ=repetitions(count)
+  fx.replay_fx=maxJ
+  return ''
+end
+function relayer(n)
+  if type(n)~='number' or n~=n or n<0 or n>2147483647 then
+    error('relayer necesita una capa entre 0 y 2147483647. Recibido '..received(n)..'.')
+  end
+  fx.layer=ceil(n)
+  return ''
+end
+local function offset(v,which)
+  if type(v)=='number' then return v end
+  if type(v)=='string' or type(v)=='function' then v=HMS_to_ms(resolve(v)) end
+  if type(v)=='number' then return v end
+  error('El '..which..' de retime debe ser un número de milisegundos o una hora como 0:00:01.25. Recibido '..received(v)..'.')
+end
+local function timespan(mode,...)
+  local n=select('#',...)
+  if n>2 then error('retime admite un modo y dos tiempos.') end
+  local a,b=...
+  return native('retime',mode,n>0 and offset(a,'inicio') or 0,n>1 and offset(b,'final') or 0,
+    line.start_time,line.end_time,syl.start_time,syl.end_time,word.start_time,word.end_time,
+    char.start_time,char.end_time,fx.start_time,fx.end_time,j,maxj,furi.start_time,furi.end_time)
+end
+function retimettag(...)
+  local a,b=timespan(...)
+  return a-fx.start_time,b-fx.start_time
+end
+function retime(...)
+  fx.start_time,fx.end_time=timespan(...)
+  fx.dur=fx.end_time-fx.start_time
+  return ''
+end
+for _,m in ipairs{'li','lo','mid1','mid2'} do
+  _G['time_'..m]=function(delay,kind)
+    local item=kind=='word' and word or kind=='syl' and syl
+    local i,n=val_i,val_n
+    if kind=='syl' then i,n=val_si,val_sn elseif kind=='word' then i,n=val_wi,val_wn end
+    local d=resolve(delay)
+    if d==nil then d=fx.offset.Delay end
+    return native('delay',m,d,i,n)+(item and (m=='li' and item.start_time or item.end_time) or 0)
+  end
+end
+local function loop_time(mode,delay,i,n,name)
+  mode,delay=resolve(mode),resolve(delay)
+  if mode==nil then mode='li' end
+  if mode~='li' and mode~='lo' and mode~='mid1' and mode~='mid2' then
+    error('El modo de '..name..' debe ser li, lo, mid1 o mid2. Recibido '..received(mode)..'.')
+  end
+  if delay==nil then delay=fx.offset.Delay end
+  if delay==nil then delay=30 end
+  return native('delay',mode,delay,i,n)
+end
+function time_peak(rise,span,...)
+  if select('#',...)>0 then error('time_peak admite la duración de subida y la duración total.') end
+  span=resolve(span)
+  if span==nil then span=fx.dur end
+  return native('peak',resolve(rise),span)
+end
+function time_edges(delay,steps,...)
+  if select('#',...)>0 then error('time_edges admite la duración y los pasos de cada extremo.') end
+  return native('edges',resolve(delay),resolve(steps),fx.dur)
+end
+
+function time_loop1(mode,d) return loop_time(mode,d,j,maxj,'time_loop1') end
+function time_loop2(mode,d) return loop_time(mode,d,J,maxJ,'time_loop2') end
+function math.distance(x,y,a,b)
+  return native('distance',resolve(x),resolve(y),resolve(a),(resolve(b)))
+end
+function math.angle(x,y,a,b)
+  return native('angle',resolve(x),resolve(y),resolve(a),(resolve(b)))
+end
+function math.polar(a,r,axis)
+  return native('polar',resolve(a),resolve(r),axis)
+end
+function math.intersect(...)
+  return native('intersect',...)
+end
+local function list_size(t,owner)
+  if type(t)~='table' then error(owner..' necesita una lista. Recibido '..received(t)..'.') end
+  local count,last=0,0
+  for key in pairs(t) do
+    if type(key)~='number' or key<1 or key~=floor(key) then
+      error('Índice inválido en '..owner..'. Recibido '..received(key)..'.')
+    end
+    count=count+1
+    last=math.max(last,key)
+  end
+  if last~=count then
+    for i=1,count+1 do
+      if t[i]==nil then error('Falta el valor '..i..' de '..owner..' (nil).') end
+    end
+  end
+  return count
+end
+local function typed_list(owner,kind,items,length,...)
+  if select('#',...)>0 then error(owner..' admite una lista y su longitud opcional.') end
+  items=resolve(items)
+  local count=list_size(items,owner)
+  if length~=nil then
+    if type(length)~='number' or length<1 or length~=floor(length) then error('La longitud de '..owner..' debe ser un entero positivo.') end
+    if count~=length then error('Se esperaban '..length..' valores en '..owner..'. Se recibieron '..count..'.') end
+  end
+  if count==0 then error('La lista de '..owner..' está vacía.') end
+  for i=1,count do
+    local v=items[i]
+    if type(v)~=kind then
+      local expected=kind=='number' and 'un número' or 'texto'
+      error('El valor '..i..' de '..owner..' debe ser '..expected..'. Recibido '..received(v)..'.')
+    end
+    if kind=='number' then finite(v,'El valor '..i..' de '..owner) end
+  end
+  return items
+end
+function table.numbers(...) return typed_list('table.numbers','number',...) end
+function table.strings(...) return typed_list('table.strings','string',...) end
+local function mapped(v,fn,active)
+  v=resolve(v)
+  if type(v)~='table' then return fn(v) end
+  active=active or {}
+  if active[v] then error('La lista contiene una referencia circular.') end
+  active[v]=true
+  local out={}
+  for k,x in pairs(v) do out[k]=mapped(x,fn,active) end
+  active[v]=nil
+  return out
+end
+"#,collection_helpers(),string_helpers(),matrix_helpers(),graph_helpers(),r#"
+local function interpolation_values(values,count,owner)
+  if count==0 then error('La lista de valores para interpolar en '..owner..' está vacía.') end
+  local result={}
+  for k=1,count do
+    local v=resolve(values[k])
+    if v==nil then error('Falta el valor '..k..' de '..owner..' (nil).') end
+    if type(v)=='string' then
+      if v:find(':',1,true) then v=HMS_to_ms(v) else v=tonumber(v) or v end
+    elseif type(v)~='number' then
+      error('El valor '..k..' de '..owner..' debe ser un número, un tiempo, un color, un alfa o un dibujo. Recibido '..received(v)..'.')
+    end
+    result[k]=v
+  end
+  return result
+end
+local function choose(t,index,name)
+  local n=list_size(t,name)
+  if n==0 then error('La lista de '..name..' está vacía.') end
+  if index==nil then return t[R(n)] end
+  index=finite(resolve(index),'El índice de '..name)
+  if index~=floor(index) then error('El índice de '..name..' debe ser un entero.') end
+  return t[(index-1)%n+1]
+end
+function shape.pick(paths,index)
+  paths=resolve(paths)
+  local value=choose(paths,index,'shape.pick')
+  native('validate_shapes',paths)
+  return value
+end
+local function palette(colors,gradients)
+  colors=resolve(colors)
+  local n=list_size(colors,'color.palette')
+  if n==0 then error('La paleta de colores está vacía.') end
+  local out={}
+  for k=1,n do
+    local item=resolve(colors[k])
+    if type(item)=='table' and gradients then out[k]=palette(item,false)
+    elseif type(item)=='string' then out[k]=native('palette',item,k)
+    else error('Se esperaba un color en la posición '..k..'. Recibido '..received(item)..'.') end
+  end
+  return out
+end
+function color.palette(colors) return palette(colors,true) end
+function color.pick(colors,index)
+  local value=choose(color.palette(colors),index,'color.pick')
+  if type(value)=='table' then return choose(value,val_i,'color.pick') end
+  return value
+end
+function table.random_index(x,y)
+  x,y=resolve(x),resolve(y)
+  local n=list_size(x,'table.random_index')
+  if n==0 or n~=list_size(y,'table.random_index') then
+    error('Las listas de coordenadas X e Y deben tener la misma cantidad de valores y al menos un punto.')
+  end
+  for k=1,n do
+    finite(x[k],'La coordenada X del punto '..k)
+    finite(y[k],'La coordenada Y del punto '..k)
+  end
+  return R(n)
+end
+function table.ipol(t,n,tags)
+  t=resolve(t)
+  local values=interpolation_values(t,list_size(t,'table.ipol'),'table.ipol')
+  n=finite(resolve(n),'La cantidad de valores de table.ipol')
+  if n<1 or n>100000 or n~=floor(n) then error('La cantidad de valores de table.ipol debe ser un entero del 1 al 100000.') end
+  if tags~=nil and type(tags)~='string' then error('El prefijo de table.ipol debe ser texto.') end
+  local out={}
+  for i=1,n do
+    local v=native('ipol',(i-1)/math.max(1,n-1),values)
+    out[i]=tags and tags..v or v
+  end
+  return out
+end
+function table.view(t,name)
+  t=resolve(t)
+  if type(t)~='table' then error('table.view esperaba una tabla y recibió '..received(t)..'.') end
+  local active={}
+  local function view(v,level)
+    if type(v)=='string' then return format('%q',v) end
+    if type(v)=='function' then return 'function' end
+    if type(v)~='table' then return tostring(v) end
+    if active[v] then return '[ciclo]' end
+    if level>12 then return '[...]' end
+    active[v]=true
+    local items={}
+    for k,value in pairs(v) do
+      items[#items+1]='['..view(k,level+1)..'] = '..view(value,level+1)
+    end
+    active[v]=nil
+    return '['..table.concat(items,level==0 and ',\\N' or ', ')..']'
+  end
+  return (name and name..' = ' or '')..view(t,0)
+end
+function math.clamp(v,a,b,cycle)
+  a,b=resolve(a) or 0,resolve(b) or 1
+  if a>b then a,b=b,a end
+  return mapped(v,function(x)
+    x=tonumber(x) or 0.5
+    if not cycle or a==b then return math.max(a,math.min(x,b)) end
+    local d=b-a
+    return math.round(b-abs((x-a)%(2*d)-d),3)
+  end)
+end
+function ass_color(r,g,b)
+  r,g,b=resolve(r),resolve(g),resolve(b)
+  if type(r)=='table' then r,g,b=r[1],r[2],r[3] end
+  return native('channels','rgb',r,g,b)
+end
+color.ass2,color.val2ass=ass_color,ass_color
+function HSV_to_RGB(h,s,v)
+  h,s,v=resolve(h),resolve(s),resolve(v)
+  if type(h)=='table' then h,s,v=h[1],h[2],h[3] end
+  return native('channels','hsv',h,s,v)
+end
+function color.HSV_to_RGB(h,s,v) return ass_color(HSV_to_RGB(h,s,v)) end
+color.ass3=color.HSV_to_RGB
+function color.random(h,s,v)
+  local function component(z,label)
+    if type(z)~='number' or z~=z or abs(z)>2147483647 then
+      error(label..' de color.random debe ser un número finito. Recibido '..received(z)..'.')
+    end
+    if label~='El tono' and (z<0 or z>100) then
+      error(label..' de color.random debe estar entre 0 y 100. Recibido '..z..'.')
+    end
+    return z
+  end
+  local function range(z,label,default)
+    z=resolve(z)
+    if z==nil then return default end
+    if type(z)=='table' then
+      if list_size(z,'color.random')~=2 then error(label..' de color.random requiere dos límites.') end
+      return R(component(z[1],label),component(z[2],label))
+    end
+    return component(z,label)
+  end
+  return color.HSV_to_RGB(range(h,'El tono',R(360)),range(s,'La saturación',100)/100,range(v,'El valor',100)/100)
+end
+local function channel_value(kind,x)
+  if type(x)~='string' and not (kind=='alpha' and type(x)=='number') then
+    local expected=kind=='alpha' and 'un alfa de 0 a 255 o &HAA&' or 'un color #RRGGBB o &HBBGGRR&'
+    error('Se esperaba '..expected..'. Recibido '..received(x)..'.')
+  end
+  local first,second,third,last
+  if type(x)=='string' then
+    first,second,third,last=x:match('^%s*%(([^,]+),([^,]+),([^,]+),([^,]+)%)%s*$')
+  end
+  if first then
+    local mix=kind=='color' and color.interpolate or alpha.interpolate
+    return mix(0.5,mix(0.5,first,last),mix(0.5,second,third))
+  end
+  return native('channels',kind,x)
+end
+function color.ass(val) return mapped(val==nil and text.color1 or val,function(x) return channel_value('color',x) end) end
+function alpha.ass(val) return mapped(val==nil and text.alpha1 or val,function(x) return channel_value('alpha',x) end) end
+color.fromstyle,alpha.fromstyle=color.ass,alpha.ass
+function alpha.val2ass(v)
+  local n=tonumber(resolve(v))
+  if not n then error('alpha.val2ass necesita un número de 0 a 255.') end
+  return alpha.ass(n)
+end
+function color.to_RGB(c)
+  return mapped(color.ass(c),function(v) return {native('channels','to_rgb',v)} end)
+end
+function color.to_HSV(c)
+  return mapped(color.ass(c),function(v) return {native('channels','to_hsv',v)} end)
+end
+local function time_value(time,key)
+  time=resolve(time)
+  if time==nil then time=fx.offset[key] end
+  if time==nil then return 0 end
+  return time
+end
+function HMS_to_ms(time)
+  return mapped(time_value(time,'time_HMS'),function(t)
+    if tonumber(t) then return finite(t,'El tiempo en milisegundos') end
+    if type(t)~='string' then error('HMS_to_ms necesita un tiempo o un número. Recibido '..received(t)..'.') end
+    local sign,h,m,s=t:match('^%s*([+%-]?)(%d+):(%d+):(%d+%.?%d*)%s*$')
+    if not h or not tonumber(s) then return t end
+    if tonumber(m)>=60 or tonumber(s)>=60 then error('Los minutos y los segundos deben ser menores que 60. Recibido '..received(t)..'.') end
+    local value=finite(math.round(((h*60+m)*60+s)*1000),'El tiempo en milisegundos')
+    return sign=='-' and -value or value
+  end)
+end
+function ms_to_HMS(time)
+  return mapped(time_value(time,'time_ms'),function(v)
+    local value=finite(v,'El tiempo de ms_to_HMS')
+    local n=math.round(abs(value))
+    return (value<0 and n>0 and '-' or '')..format('%d:%02d:%02d.%03d',floor(n/3600000),floor(n/60000)%60,floor(n/1000)%60,n%1000)
+  end)
+end
+function time_to_frame(t)
+  return mapped(HMS_to_ms(time_value(t,'Time')),function(n) return ceil(finite(n,'El tiempo de time_to_frame')/frame_dur) end)
+end
+function frame_to_ms(t)
+  return mapped(time_value(t,'frames'),function(n) return math.round(finite(n,'El fotograma de frame_to_ms')*frame_dur,2) end)
+end
+function frame_to_HMS(t) return ms_to_HMS(frame_to_ms(t)) end
+local function schedule(kind,times,values,...)
+  local suffix=kind=='color' and 'c' or 'a'
+  local set=kind=='color' and color or alpha
+  local name=kind..'.set'
+  local tags,n={...},select('#',...)
+  if n==0 then tags,n={'\\1'..suffix},1 end
+  local channels={}
+  for i=1,n do
+    local tag=tags[i]
+    if type(tag)~='string' or not (tag:match('^\\[1-4]+'..suffix..'$') or
+       kind=='color' and tag=='\\c' or kind=='alpha' and tag=='\\alpha') then
+      error('La etiqueta '..i..' de '..name..' debe indicar un canal como \\1'..suffix..'. Recibido '..received(tag)..'.')
+    end
+    channels[i]=kind..(tag:match('\\([1-4])') or '1')
+  end
+  times,values=resolve(times),resolve(values)
+  if times==nil then times={l.start_time+l.dur/2} end
+  if values==nil then values={text[kind..'2']} end
+  times=HMS_to_ms(times)
+  if type(times)~='table' then times={times} end
+  if list_size(times,name)==0 then error('La lista de tiempos de '..name..' está vacía.') end
+  for i,t in ipairs(times) do
+    if type(t)=='table' then
+      local count=list_size(t,name)
+      local at=' del tramo '..i..' de '..name
+      if count<1 or count>3 then error('El tramo '..i..' de '..name..' admite inicio, duración y aceleración.') end
+      t[1]=finite(t[1],'El inicio'..at)
+      if count>=2 then
+        t[2]=finite(t[2],'La duración'..at)
+        if t[2]<0 then error('La duración'..at..' no puede ser negativa. Recibido '..t[2]..'.') end
+      end
+      if count==3 then
+        t[3]=finite(t[3],'La aceleración'..at)
+        if t[3]<=0 or t[3]>100000 then error('La aceleración'..at..' debe ser mayor que 0 y como máximo 100000. Recibido '..t[3]..'.') end
+      end
+    else times[i]=finite(t,'El tiempo '..i..' de '..name) end
+  end
+  values=set.ass(values)
+  if type(values)~='table' then values={values} end
+  if list_size(values,name)==0 then error('La lista de valores de '..name..' está vacía.') end
+  local out={}
+  local function event(v)
+    local result={}
+    for i,tag in ipairs(tags) do result[i]=tag..(v or text[channels[i]]) end
+    return table.concat(result)
+  end
+  for i,v in ipairs(values) do
+    if type(v)=='table' then v=choose(v,val_i,name) end
+    if type(v)~='string' then error('El valor '..i..' de '..name..' admite un solo nivel de listas por unidad.') end
+    out[i]=event(v)
+  end
+  return native('schedule',fx.start_time,fx.end_time,frame_dur,out[#times+1] or event(),out,times)
+end
+function color.set(times,values,...) return schedule('color',times,values,...) end
+function alpha.set(times,values,...) return schedule('alpha',times,values,...) end
+local measures
+local function measure(s)
+  local pair=measures[s]
+  if not pair then
+    pair={native('measure',s)}
+    measures[s]=pair
+  end
+  return pair
+end
+function aegisub.width(s)
+  s=resolve(s)
+  if type(s)~='string' then error('aegisub.width necesita texto.') end
+  if measures[s] or s:find('{',1,true) then return math.round(measure(s)[1],3) end
+  local raw=s
+  s=s:gsub('\\[Nn]','\n'):gsub('\\h',' ')
+  local w,prev,widest=0,nil,0
+  for c in s:gmatch('[%z\1-\127\194-\244][\128-\191]*') do
+    if c=='\n' then
+      widest,w,prev=math.max(widest,w),0,nil
+    else
+      local cell=line.advances[c]
+      if not cell then return math.round(measure(raw)[1],3) end
+      w=w+cell
+      if prev and line.kerning then w=w+(line.kerning[prev..c] or 0) end
+      prev=c
+    end
+  end
+  return math.round(math.max(widest,w),3)
+end
+function aegisub.height(s)
+  s=resolve(s)
+  if s==nil then return math.round(l.height,3) end
+  if type(s)~='string' then error('aegisub.height necesita texto.') end
+  if measures[s] or s:find('{',1,true) or s:find('\\[Nn]') or s:find('\n',1,true) then
+    return math.round(measure(s)[2],3)
+  end
+  return math.round(l.height,3)
+end
+function alpha.random(a,b)
+  local function byte(x) return tonumber(alpha.ass(x):sub(3,4),16) end
+  return alpha.val2ass(R(byte(a or 0),byte(b or 255)))
+end
+for _,name in ipairs{'size','ratio','displace','rotate','width','height','divide','array','reflect','reverse','ASSDraw3','oblique','to_bezier','round'} do
+  local key=name
+  shape[key]=function(path,a,b,c)
+    path=resolve(path)
+    a,b,c=resolve(a),resolve(b),resolve(c)
+    if path==nil and key=='ASSDraw3' then path=l.raw:match('\\i?clip%b()') or shape.rectangle end
+    if type(path)=='table' and key~='array' then
+      local result={}
+      for i,v in ipairs(path) do result[i]=shape[key](v,a,b,c) end
+      return result
+    end
+    return native(key,path,a,b,c)
+  end
+end
+function shape.info(path)
+  minx,miny,w_shape,h_shape,n_points=native('info',resolve(path))
+  maxx,maxy=minx+w_shape,miny+h_shape
+  c_shape,m_shape=(minx+maxx)/2,(miny+maxy)/2
+  return minx,miny,maxx,maxy
+end
+function shape.origin(path) return shape.displace(path,'origin') end
+function shape.to_line(path,step)
+  return mapped(path,function(p) return native('linear',p,resolve(step) or 2) end)
+end
+function shape.point(path,step)
+  return mapped(path,function(p) return native('points',step and shape.redraw(p,step) or p) end)
+end
+function shape.cut(path,t,origin)
+  t,origin=resolve(t),resolve(origin)
+  if t==nil then t=0.85 end
+  return native('cut',shape.ASSDraw3(path),t,origin)
+end
+local function reference(value,points,source)
+  value=resolve(value)
+  if value==nil then value=points[1]
+  elseif source and type(value)=='number' then
+    if not points[value] then error('El punto '..value..' de shape.pointpos está fuera del dibujo. Hay '..#points..' puntos.') end
+    value=points[value]
+  elseif type(value)=='string' then
+    local x,y=value:match('([%+%-%.%d]+)%s+([%+%-%.%d]+)')
+    value={tonumber(x),tonumber(y)}
+  end
+  if type(value)~='table' then error('Indica un punto {x, y} en shape.pointpos.') end
+  return finite(value.x or value[1],'La coordenada X de shape.pointpos'),finite(value.y or value[2],'La coordenada Y de shape.pointpos')
+end
+function shape.pointpos(path,source,dest)
+  path=shape.ASSDraw3(path)
+  local points=shape.point(path)
+  local a,b=reference(source,points,true)
+  local x,y=reference(dest,points,false)
+  return shape.displace(path,x-a,y-b)
+end
+function shape.pos(path)
+  path=shape.ASSDraw3(path)
+  local shapes=shape.divide(path)
+  if #shapes==0 then error('shape.pos necesita al menos un trazo.') end
+  maxloop(#shapes)
+  shape.info(path)
+  local x,y=c_shape,m_shape
+  shape.info(shapes[j])
+  return format('{\\pos(%s,%s)}',fx.pos_x+c_shape-x,fx.pos_y+m_shape-y)..shape.origin(shapes[j])
+end
+function shape.to_outline(path,width)
+  width=resolve(width)
+  if width==nil then width=1.02 end
+  local radius=finite(width,'El grosor de shape.to_outline')/2
+  return mapped(path,function(p) return native('stroke',p,radius) end)
+end
+function shape.from_clip()
+  local raw=l.raw:match('\\i?clip%(([^)]*)%)')
+  if not raw then return '' end
+  local k,m=raw:match('^%s*(%d+)%s*,%s*([mn].*)')
+  local path=m or raw
+  if k then path=shape.ratio(path,2^(1-math.clamp(tonumber(k),1,31))) end
+  if not path:match('^%s*[mn]') then
+    local x,y,r,b=raw:match('^([^,]+),([^,]+),([^,]+),([^,]+)$')
+    if not b then return '' end
+    path=format('m %s %s l %s %s %s %s %s %s',x,y,r,y,r,b,x,b)
+  end
+  return '{\\an7\\pos(0,0)\\p1}'..shape.ASSDraw3(path)
+end
+function tag.clip_shape(s,x,y)
+  return native('clip_shape',resolve(s),fx.pos_x+(x or 0),fx.pos_y+(y or 0),j)
+end
+local tracking
+local function clip_grid(j,rows,cols,lx,ty,w,h,mode,moves)
+  lx,ty,w,h,mode,moves=resolve(lx),resolve(ty),resolve(w),resolve(h),resolve(mode),resolve(moves)
+  local key=type(lx)=='table' and lx.track and lx or moves
+  if type(key)=='table' and key.track then
+    if type(key.track)~='function' then error('El movimiento del recorte requiere una función.') end
+    local previous=tracking
+    tracking={j,rows,cols,l.outline+l.shadow,key.hide}
+    local result=key.track()
+    tracking=previous
+    return result
+  end
+  if type(lx)=='string' and not tonumber(lx) or type(moves)=='string' then
+    error('En tag.clip escribe el movimiento entre comillas dentro de la llamada o usa una tabla de desplazamientos X, Y.')
+  end
+  if lx==nil then lx=fx.move_l1 end
+  if ty==nil then ty=fx.move_t1 end
+  if w==nil then w=val_width end
+  if h==nil then h=val_height end
+  if mode==nil then mode=79 end
+  return native('clip',j,rows,cols,lx,ty,w,h,mode,l.outline+l.shadow,fx.dur,moves)
+end
+function tag.slice_clip(width,...)
+  if select('#',...)>0 then error('tag.slice_clip admite un grosor.') end
+  width=finite(resolve(width),'El grosor de tag.slice_clip')
+  if width<=0 then error('El grosor de tag.slice_clip debe ser positivo.') end
+  local cx,cy=fx.pos_x,fx.pos_y
+  if R(2)==1 then
+    local size=math.min(width,val_height)
+    local y=val_top+R(val_height-size)
+    return format('\\clip(%s,%s,%s,%s)',cx-val_width,y,cx+val_width,y+size)
+  end
+  local size=math.min(width,val_width)
+  local x=val_left+R(val_width-size)
+  return format('\\clip(%s,%s,%s,%s)',x,cy-val_height,x+size,cy+val_height)
+end
+function tag.edge_clip(mode,delay,margin,...)
+  if select('#',...)>0 then error('tag.edge_clip admite modo, duración y margen horizontal.') end
+  local axis,edge=R(2),R(0,1)
+  local size=axis==1 and val_height or val_width
+  local offset=math.min(size,R(size))
+  local length=math.min(size-offset,R(size-offset))
+  return native('edge_clip',resolve(mode),resolve(delay),resolve(margin),fx.dur,fx.pos_l,fx.pos_t,
+    val_width,val_height,axis,edge,offset,length)
+end
+local split_seed
+local function clip_seed(seed)
+  if seed~=nil then return seed end
+  if not split_seed then split_seed=math.random() end
+  return split_seed
+end
+function tag.scatter_clip(path,size,progress,seed,...)
+  if select('#',...)>0 then error('tag.scatter_clip admite dibujo, tamaño, avance y semilla.') end
+  return native('scatter_clip',resolve(path),resolve(size),resolve(progress),l.width,l.height,l.center,l.middle,clip_seed(resolve(seed)))
+end
+function tag.split_clip(kind,gap,w,h,x,y,seed,...)
+  if select('#',...)>0 then error('tag.split_clip admite perfil, separación, ancho, alto, centro X e Y y semilla.') end
+  kind,seed=resolve(kind),resolve(seed)
+  if kind=='random' then seed=clip_seed(seed) end
+  w,h,x,y=resolve(w),resolve(h),resolve(x),resolve(y)
+  if w==nil then w=l.width end
+  if h==nil then h=l.height end
+  if x==nil then x=l.center end
+  if y==nil then y=l.middle end
+  return native('split_clip',kind,resolve(gap),w,h,x,y,seed)
+end
+function tag.clip(lx,ty,w,h,mode,moves)
+  return clip_grid(j,fx.loop_v,fx.loop_h,lx,ty,w,h,mode,moves)
+end
+function tag.clip2(lx,ty,w,h,moves)
+  return clip_grid(1,1,1,lx,ty,w,h,79,moves)
+end
+local function motion(key,a,b,c,d,e,counter)
+  return native(key,val_width,val_height,l.descent,Nmove,fx.dur,frame_dur,
+    fx.move_x1,fx.move_y1,fx.move_x2,fx.move_y2,fx.pos_x,fx.pos_y,fx.movet_i,fx.movet_f,math.random(),
+    a,b,c,d,e,text.style,tracking,random_mode and random_scope(random_mode),resolve(counter))
+end
+function shape.jump(dx,dy,rise,first,last,clip,...)
+  if select('#',...)>0 then error('shape.jump admite desplazamientos X e Y, duración de subida, inicio, fin y recorte.') end
+  return motion('jump',resolve(dx),resolve(dy),resolve(rise),resolve(first),resolve(last),clip)
+end
+function shape.lmove(points,times,limits,accel,clip,...)
+  if select('#',...)>0 then error('shape.lmove admite coordenadas, tiempos, intervalo, aceleración y recorte.') end
+  return motion('lmove',resolve(points),resolve(times),resolve(limits),resolve(accel),resolve(clip))
+end
+local function movement_time(value,fallback,label)
+  value=resolve(value)
+  if value==nil then return fallback end
+  return finite(value,label)
+end
+local function movement_span(t1,t2,name)
+  return movement_time(t1,fx.movet_i,'El inicio de '..name),movement_time(t2,fx.movet_f,'El fin de '..name)
+end
+local function shake(name,rx,ry,times,accel,step,counter)
+  rx,ry=resolve(rx),resolve(ry)
+  if rx==nil then rx=val_height*0.4 end
+  if ry==nil then ry=rx end
+  return motion(name,rx,ry,times,resolve(accel),resolve(step),counter)
+end
+function shape.rmove3(rx,ry,times,accel,step,counter,...)
+  if select('#',...)>0 then error('shape.rmove3 admite dos desplazamientos, tiempos, aceleración, intervalo y contador.') end
+  times=resolve(times)
+  if times==nil then times={0,fx.dur} end
+  return shake('rmove3',rx,ry,times,accel,step,counter)
+end
+function shape.rmove(rx,ry,t1,t2,accel,step,counter,...)
+  if select('#',...)>0 then error('shape.rmove admite dos desplazamientos, inicio, fin, aceleración, intervalo y contador.') end
+  return shake('rmove',rx,ry,{movement_span(t1,t2,'shape.rmove')},accel,step,counter)
+end
+function shape.rmove2(rx,ry,times,accel,...)
+  if select('#',...)>0 then error('shape.rmove2 admite dos desplazamientos, tiempos y aceleración.') end
+  times=resolve(times)
+  if times==nil then times={} end
+  local n=list_size(times,'Los tiempos de shape.rmove2')
+  if n>5 then error('shape.rmove2 acepta {inicio, fin, intervalo, duración, pausa}.') end
+  local values={}
+  for i=1,n do values[i]=finite(times[i],'El tiempo '..i..' de shape.rmove2') end
+  times=values
+  local t,stop=times[1] or 0,times[2] or fx.dur
+  if stop<t then error('El fin de shape.rmove2 es anterior al inicio.') end
+
+  local interval=times[3] or math.round(2.8*frame_dur,2)
+  local active=times[4] or Rrd(3,6)*interval
+  local pause=times[5] or Rrd(4,8)*interval
+  if interval<=0 or active<=0 or pause<0 then error('Revisa la duración, el intervalo y la pausa de shape.rmove2.') end
+  local ranges,n={},1
+  while t<stop do
+    if n>1024 then error('Demasiados intervalos en shape.rmove2.') end
+    local duration=Rrd(0.75*active,1.25*active,1,4*n)
+    if not (n==1 and Rrd(1,2,1,2*n)==2) then t=t+Rrd(0.65*pause,1.25*pause,1,-2*pi*n) end
+    if t>=stop then break end
+    ranges[#ranges+1],ranges[#ranges+2]=t,math.min(stop,t+duration)
+    t=t+duration
+    n=n+1
+  end
+  if #ranges==0 then ranges={stop,stop} end
+  return shake('rmove2',rx,ry,ranges,accel,{interval},1)
+end
+function shape.rmove4(rx,ry,start,stop,accel,step,options,...)
+  if select('#',...)>0 then error('shape.rmove4 admite dos desplazamientos, inicio, fin, aceleración, intervalo y opciones.') end
+  start,stop=movement_span(start,stop,'shape.rmove4')
+  local trace=shake('rmove4',rx,ry,{start,stop},accel,step)
+  local config=resolve(options)
+  if config==nil then config={} end
+  local count=list_size(config,'Las opciones de shape.rmove4')
+  if count>3 then error('shape.rmove4 acepta {intervalo, amplitud, aceleración}.') end
+  local function positive(v,i)
+    local label=({'El intervalo','La amplitud','La aceleración'})[i]..' de shape.rmove4'
+    local n=finite(v,label)
+    if n<0 or i==1 and n==0 then error(label..(i==1 and ' debe ser positivo.' or ' no puede ser negativa.')) end
+    return n
+  end
+  local checked={}
+  for i=1,count do
+    local v=config[i]
+    if type(v)=='table' then
+      if list_size(v,'shape.rmove4')~=2 then error('Cada intervalo de shape.rmove4 necesita dos límites.') end
+      checked[i]={positive(v[1],i),positive(v[2],i)}
+    else checked[i]=positive(v,i) end
+  end
+  config=checked
+  local function sample(x,c)
+    if type(x)=='table' then return Rrd(100*x[1],100*x[2],1,c)/100 end
+    return x
+  end
+  local strength=config[2] or 25*ratio
+  local center=type(strength)=='table' and abs(strength[2]-strength[1])/2 or strength/2
+  local tail={'\\fscx0\\fscy0'}
+  local i,t=0,start
+  while t<stop do
+    local dt=math.round(sample(config[1] or 1.5*frame_dur,i),2)
+    if dt<=0 or i>=8192 then error('Revisa el intervalo de shape.rmove4.') end
+    local dx=math.max(0,sample(strength,2*i))
+    local acc=sample(config[3] or 1,-pi*i)
+    local finish=math.min(t+dt,stop)
+    if finish==stop or i%2==1 then dx=0 end
+    tail[#tail+1]=format('\\t(%s,%s,%s,\\fscx%s)',t,finish,acc,dx)
+    t,i=finish,i+1
+  end
+  tail[#tail+1]='\\p1}m 0 0 m 100 100 {\\p0\\r'
+  trace=trace:gsub('\\pos%(([^,]+),',function(x) return '\\pos('..(tonumber(x)-center)..',' end,1)
+  return (trace:gsub('\\r',function() return '\\r'..table.concat(tail) end,1))
+end
+function shape.omove(points,t1,t2,step,accel,...)
+  if select('#',...)>0 then error('shape.omove admite puntos, inicio, fin, intervalo y aceleración.') end
+  step=movement_time(step,2*frame_dur,'El intervalo de shape.omove')
+  return motion('omove',resolve(points),0,{movement_span(t1,t2,'shape.omove')},resolve(accel),{step})
+end
+function tag.ipol(t,...)
+  local values={...}
+  local count=select('#',...)
+  if type(values[1])=='table' then
+    if count~=1 then error('Pasa a tag.ipol una sola lista o los valores por separado.') end
+    values=values[1]
+    count=list_size(values,'tag.ipol')
+  end
+  t=resolve(t)
+  if t==nil then t=0.5 end
+  if type(t)=='table' then
+    if list_size(t,'tag.ipol')~=2 then error('El avance de tag.ipol requiere {índice, total}.') end
+    local i=finite(t[1],'El índice de tag.ipol')
+    local n=finite(t[2],'El total de tag.ipol')
+    if n<1 or n~=floor(n) then error('El total de tag.ipol debe ser un entero positivo.') end
+    t=(i-1)/math.max(1,n-1)
+  end
+  return native('ipol',t,interpolation_values(values,count,'tag.ipol'))
+end
+local function mix_colors(t,a,b)
+  t=resolve(t) or module or 0
+  return mapped(a,function(x)
+    return mapped(b,function(y) return tag.ipol(t,x,y) end)
+  end)
+end
+local function mix_pair(kind,t,...)
+  local n=select('#',...)
+  local a,b=...
+  if n>2 then error(kind..'.interpolate acepta dos extremos.') end
+  if n>=1 and a==nil or n>=2 and b==nil then
+    local index=a==nil and 1 or 2
+    error('Falta el valor '..index..' de '..kind..'.interpolate (nil). Revisa la lista de valores.')
+  end
+  if n<2 then b=text[kind..'2'] end
+  local channel=kind=='color' and color or alpha
+  return mix_colors(t,channel.ass(a),channel.ass(b))
+end
+function color.interpolate(t,...) return mix_pair('color',t,...) end
+function alpha.interpolate(t,...) return mix_pair('alpha',t,...) end
+interpolate=tag.ipol
+
+local function interval(t,label)
+  if type(t)=='table' then
+    if #t>3 or next(t)==nil then error(label..' espera {inicio, fin} con un índice opcional.') end
+    local a,b,k=t[1],t[2],t[3]
+    if a==nil then a=0 end
+    if b==nil then b=fx.dur end
+    if k==nil then k=1 end
+    return a,b,k
+  end
+  if t==nil then t=fx.dur end
+  return 0,t,1
+end
+local function glitter_tag(v,i)
+  if v==nil then return '' end
+  if type(v)=='function' then v=v(i) end
+  if type(v)~='string' then error('Las etiquetas de tag.glitter deben ser texto. Recibido '..received(v)..'.') end
+  return v
+end
+function tag.glitter(t,a,b)
+  local t1,t2=interval(resolve(t),'tag.glitter')
+  if retime_mode then t1,t2=retimettag(retime_mode,t1,t2) end
+  local seed=math.random()
+  local scope=random_mode and random_scope(random_mode)
+  if type(a)~='function' and type(b)~='function' then
+    return native('glitter',t1,t2,glitter_tag(a),glitter_tag(b),frame_dur,fx.sizex,seed,scope)
+  end
+  t1=finite(t1,'El inicio de tag.glitter')
+  t2=finite(t2,'El fin de tag.glitter')
+  local out,i,when,size={},0,t1,0
+  while when<t2 do
+    local first,second=glitter_tag(a,i),glitter_tag(b,i)
+    local part
+    part,when=native('glitter',t1,t2,first,second,frame_dur,fx.sizex,seed,scope,i,when)
+    size=size+#part
+    if size>1048576 then error('La secuencia de destellos supera 1 MiB.') end
+    i=i+1
+    out[i]=part
+  end
+  return table.concat(out)
+end
+function tag.syllable_progress(scale,...)
+  if select('#',...)>0 then error('tag.syllable_progress admite una escala.') end
+  if scale==nil then scale=1 end
+  return native('syllable_progress',resolve(scale))
+end
+function math.syllable_angles(speed,start,seed,...)
+  if select('#',...)>0 then error('math.syllable_angles admite velocidad, ángulo inicial y semilla.') end
+  if start==nil then start=0 end
+  if seed==nil then seed=math.random() end
+  return native('syllable_angles',resolve(speed),resolve(start),resolve(seed),#l.syl)
+end
+function tag.equalizer(axis,minimum,maximum)
+  return native('equalizer',resolve(axis),resolve(minimum),resolve(maximum),math.random())
+end
+function tag.oscill_fr(angle,waves,phase,...)
+  if select('#',...)>0 then error('tag.oscill_fr admite ángulo, frecuencia y fase.') end
+  phase=resolve(phase)
+  if phase==nil then phase=module end
+  return native('oscill_fr',resolve(angle),resolve(waves),phase)
+end
+function tag.random_step(low,high,...)
+  if select('#',...)>0 then error('tag.random_step admite un mínimo y un máximo.') end
+  low=finite(resolve(low),'El intervalo mínimo de tag.random_step')
+  high=finite(resolve(high),'El intervalo máximo de tag.random_step')
+  if low<=0 or high<low then error('tag.random_step necesita dos intervalos positivos de menor a mayor.') end
+  return function() return R(low,high) end
+end
+function tag.oscill(t,delay,...)
+  t=resolve(t)
+  if type(t)=='table' and type(t[1])=='table' then
+    local result={}
+    for k,v in ipairs(t) do result[k]=tag.oscill(v,delay,...) end
+    return table.concat(result)
+  end
+  if t==nil or t==false then error('Falta la duración de tag.oscill.') end
+  local t1,t2,index=interval(t,'tag.oscill')
+  if retime_mode then t1,t2=retimettag(retime_mode,t1,t2) end
+  local step,span,accel,dilation,offset=delay,nil,1,0,0
+  if type(delay)=='table' then
+    if #delay>4 then error('El intervalo de tag.oscill admite hasta cuatro valores.') end
+    step,accel,dilation,offset=delay[1],delay[2] or 1,delay[3] or 0,delay[4] or 0
+    if delay[2]==false or delay[3]==false or delay[4]==false then error('En tag.oscill usa números para la aceleración, la dilatación y el desfase.') end
+    if type(step)=='table' then
+      if #step>2 then error('El par de tag.oscill admite intervalo y duración.') end
+      step,span=step[1],step[2]
+    end
+  end
+  local tags,n={...},select('#',...)
+  if type(tags[1])=='table' then tags,n=tags[1],#tags[1] end
+  if n==0 then error('Se esperaba al menos una etiqueta en tag.oscill.') end
+  local dynamic=type(step)=='function' or type(offset)=='function' or oscill_random
+  for k=1,n do
+    if type(tags[k])=='function' then dynamic=true
+    elseif type(tags[k])~='string' then error('La etiqueta '..k..' de tag.oscill debe ser texto. Recibido '..received(tags[k])..'.') end
+  end
+  if span==false then error('La duración de la transición de tag.oscill debe ser un número.') end
+  dilation=finite(dilation,'La dilatación de tag.oscill')/2
+  if not dynamic then return native('oscill',t1,t2,step,span or step,accel,offset,index,tags,oscill_default and 1 or 0,dilation) end
+  t1=finite(t1,'El inicio de tag.oscill')
+  t2=finite(t2,'El fin de tag.oscill')
+  index=finite(index,'El índice de tag.oscill')
+  if index<1 or index~=floor(index) then error('El índice de tag.oscill debe ser un entero positivo.') end
+  local output,k,size={},0,0
+  while t1<t2 do
+    if k>=8192 then error('tag.oscill supera las 8192 transiciones. Aumenta el intervalo.') end
+    local duration=type(step)=='function' and finite(step(k),'El intervalo de tag.oscill') or finite(step,'El intervalo de tag.oscill')+k*dilation
+    if duration<=0 then error('El intervalo de tag.oscill debe ser mayor que cero. Recibido '..duration..' ms.') end
+    local s=tags[oscill_random and R(n) or (k+index-1)%n+1]
+    if type(s)=='function' then s=s(k) end
+    if type(s)=='table' then
+      if #s==0 then error('La función de tag.oscill devolvió una lista vacía.') end
+      s=s[(k+index-1)%#s+1]
+    end
+    if type(s)~='string' then error('La función de tag.oscill debe devolver texto o una lista de etiquetas.') end
+    local stop=math.min(t1+duration,t2)
+    local part=native('oscill',t1,stop,duration,span or duration,accel,0,1,{s},oscill_default and stop==t2 and 1 or 0,0,1,k)
+    size=size+#part
+    if size>1048576 then error('La secuencia de etiquetas supera 1 MiB.') end
+    output[k+1]=part
+    t1=t1+duration
+    k=k+1
+    if k%n==0 and t1<t2 then
+      local delta=offset
+      if type(delta)=='function' then delta=delta(k-1) end
+      t1=t1+finite(delta,'El desfase de tag.oscill')
+    end
+  end
+  return table.concat(output)
+end
+function tag.oscill2(times,...)
+  local tags,n={...},select('#',...)
+  if type(tags[1])=='table' then tags,n=tags[1],#tags[1]
+  elseif n==0 then
+    tags={Re{'\\frRds(10)\\frxyRds(40)','\\faxyRcs(0.25)','\\fscxyrRc(0.75,1.25)','\\xybordRdr(3,12)','\\xyshadRdrs(20)'}}
+    n=1
+  end
+  if n==0 then error('Faltan las etiquetas de tag.oscill2.') end
+  for i=1,n do
+    if type(tags[i])~='string' and type(tags[i])~='function' then
+      error('La etiqueta '..i..' de tag.oscill2 debe ser texto o una función. Recibido '..received(tags[i])..'.')
+    end
+  end
+  times=resolve(times)
+  if type(times)~='table' or #times==0 then error('tag.oscill2 requiere una lista de tiempos como {inicio, fin, intervalo}.') end
+  if times[1]=='random' then
+    if #times>5 then error('En tag.oscill2 usa {"random", duración, intervalo, pausa mínima, pausa máxima}.') end
+    local function positive(i,default)
+      if times[i]==nil then return default end
+      local v=finite(times[i],'El parámetro '..i..' de tag.oscill2')
+      if v<=0 then error('Los intervalos de tag.oscill2 deben ser positivos.') end
+      return v
+    end
+    local duration,step=positive(2,6.4*frame_dur),positive(3,1.6*frame_dur)
+    local a,b=positive(4,520),positive(5,1560)
+    if a>b then error('La pausa mínima de tag.oscill2 no puede superar la máxima.') end
+    local t=Rrd(1,86)*10
+    times={}
+    while t+duration<=fx.dur do
+      if #times>=1024 then error('Demasiados intervalos en tag.oscill2.') end
+      times[#times+1]={t,t+duration,step}
+      t=t+Rrd(a,b,10,3*#times)
+    end
+  elseif type(times[1])~='table' then times={times} end
+  local out,size={},0
+  for i,range in ipairs(times) do
+    if type(range)~='table' or #range<2 or #range>4 then
+      error('El tramo '..i..' de tag.oscill2 requiere {inicio, fin, intervalo} y un cuarto valor opcional para mantener el cambio.')
+    end
+    local start=finite(range[1],'El inicio del tramo '..i..' de tag.oscill2')
+    local stop=finite(range[2],'El fin del tramo '..i..' de tag.oscill2')
+    if start>stop then error('El inicio del tramo '..i..' de tag.oscill2 es posterior al fin.') end
+    local delay=range[3]
+    if delay==nil then delay=frame_dur end
+    local body=tags[(i-1)%n+1]
+    if type(body)=='function' then body=body(i) end
+    if type(body)~='string' then error('La función del tramo '..i..' de tag.oscill2 debe devolver texto.') end
+    local item=tag.oscill({start,stop},delay,body)
+    if not range[4] then item=item..format('\\tzero(%s,%s,%s)',stop,stop,body) end
+    size=size+#item
+    if size>1048576 then error('La secuencia de tag.oscill2 supera 1 MiB.') end
+    out[i]=item
+  end
+  return table.concat(out)
+end
+function math.i(k,a,b,c)
+  k,a,b,c=resolve(k),resolve(a),resolve(b),resolve(c)
+  if k==nil then k=j end
+  if a==nil then a=1 end
+  if b==nil then b=1 end
+  if c==nil then c=1 end
+  return native('indices',k,a,b,c)
+end
+function math.count()
+  local index=0
+  return function() index=index+1 return index end
+end
+function math.to16(value)
+  return mapped(value,function(n)
+    if type(n)~='number' then return n end
+    return format('%X',math.round(finite(n,'El valor de math.to16')))
+  end)
+end
+function math.rotate(p,axis,angle)
+  return native('vector_rotation',resolve(p),resolve(axis),(resolve(angle)))
+end
+function math.factk(n) return native('factk',(resolve(n))) end
+function math.bernstein(i,n,t) return native('bernstein',resolve(i),resolve(n),(resolve(t))) end
+function math.point(n,rx,ry,x1,y1,x2,y2)
+  n,rx,ry=resolve(n),resolve(rx),resolve(ry)
+  if n==nil then n=4 end
+  if type(n)~='number' or n<2 or n>128 or n~=floor(n) then
+    error('math.point necesita entre 2 y 128 puntos de control. Recibido '..received(n)..'.')
+  end
+  rx=rx==nil and 2.5*l.fontsize or finite(rx,'El intervalo X de math.point')
+  ry=ry==nil and 2.5*l.fontsize or finite(ry,'El intervalo Y de math.point')
+  x1,y1,x2,y2=resolve(x1),resolve(y1),resolve(x2),resolve(y2)
+  local t={x1==nil and Rs(rx) or finite(x1,'La X inicial de math.point'),
+           y1==nil and Rs(ry) or finite(y1,'La Y inicial de math.point')}
+  for k=2,n-1 do t[#t+1]=Rs(rx) t[#t+1]=Rs(ry) end
+  t[#t+1]=x2==nil and 0 or finite(x2,'La X final de math.point')
+  t[#t+1]=y2==nil and 0 or finite(y2,'La Y final de math.point')
+  return t
+end
+local function control_points(p,name)
+  if type(p)=='string' then return native('controls',p) end
+  if type(p)~='table' then error(name..' necesita un dibujo o una lista de puntos. Recibido '..received(p)..'.') end
+  return p
+end
+function math.angle_bezier(p,t)
+  p,t=resolve(p),resolve(t)
+  if t==nil then t=1 end
+  return native('tangent',control_points(p,'math.angle_bezier'),finite(t,'El parámetro t de math.angle_bezier'))
+end
+function math.confi_bezier(n,x,y,t,axis)
+  n,x,y,t=resolve(n),resolve(x),resolve(y),resolve(t)
+  x=control_points(x,'math.confi_bezier')
+  local nx=list_size(x,'las coordenadas de math.confi_bezier')
+  local ny=y~=nil and list_size(y,'las coordenadas Y de math.confi_bezier')
+  if n==nil then
+    if ny and nx~=ny then error('math.confi_bezier recibió '..nx..' valores X y '..ny..' valores Y.') end
+    n=ny or nx/2
+  end
+  if type(n)~='number' or n~=floor(n) or n<1 or n>128 or (ny and (nx<n or ny<n)) or (not ny and nx<2*n) then
+    error('math.confi_bezier necesita entre 1 y 128 pares X, Y. Revisa el número de puntos y sus coordenadas.')
+  end
+  if axis~=nil and axis~='x' and axis~='y' and axis~='xy' then
+    error('El eje de math.confi_bezier debe ser x, y o xy. Recibido '..received(axis)..'.')
+  end
+  local p={}
+  for i=1,n do
+    if y then p[2*i-1],p[2*i]=x[i],y[i] else p[2*i-1],p[2*i]=x[2*i-1],x[2*i] end
+  end
+  return native('bezier',p,finite(t,'El parámetro t de math.confi_bezier'),axis)
+end
+function graph.gear(radius,count,tooth,double)
+  return native('gear',resolve(radius) or 100,resolve(count) or 8,resolve(tooth) or 'm 0 0 l 100 0',double and 1 or 0)
+end
+local function dimension(size,default)
+  size=resolve(size)
+  if size==nil or size=='default' then return default end
+  return _ke_number(size)
+end
+function shape.multi1(size,pixel)
+  return native('multi1',dimension(size,math.max(val_width,val_height)),resolve(pixel) or 4*ratio)
+end
+function shape.multi2(w,h,pixel)
+  return native('multi2',dimension(w,val_width),dimension(h,val_height),resolve(pixel) or 6*ratio)
+end
+function shape.multi3(size,pixel,path)
+  return native('multi3',dimension(size,math.distance(val_width,val_height)),resolve(pixel) or 4*ratio,resolve(path) or shape.circle)
+end
+function shape.multi4(size,n,rings,limit)
+  return native('multi4',dimension(size,math.distance(val_width,val_height)),resolve(n),resolve(rings),resolve(limit))
+end
+function shape.multi9(path,n,tags,vertical,...)
+  if select('#',...)>0 then error('shape.multi9 admite dibujo, cantidad, etiquetas y dirección vertical.') end
+  if path==nil then path=shape.rectangle end
+  n,tags,vertical=resolve(n),resolve(tags),resolve(vertical)
+  if vertical~=nil and type(vertical)~='boolean' then error('La dirección vertical de shape.multi9 debe ser true o false.') end
+  if type(path)~='string' and type(path)~='function' then error('Se necesita un dibujo o una función en shape.multi9. Recibido '..received(path)..'.') end
+  n=n==nil and 8 or finite(n,'La cantidad de figuras de shape.multi9')
+  if n>8192 or n<0 or n~=floor(n) then error('La cantidad de figuras de shape.multi9 debe ser un entero entre 0 y 8192.') end
+  n=math.max(2,n)
+  if tags~=nil then
+    if list_size(tags,'las etiquetas de shape.multi9')==0 then error('La lista de etiquetas de shape.multi9 está vacía.') end
+    if type(tags[1])=='table' then tags=table.concat4(tags) end
+  end
+  if type(path)~='function' then path=shape.origin(path) end
+  local a,size={'{\\p1}'},5
+  for i=1,n do
+    local prefix=vertical and i>1 and '{\\p0}\\N{\\p1' or '{'
+    local tag
+    if tags then tag=tags[(i-1)%#tags+1] else tag='\\1c'..color.random(nil,82) end
+    if type(tag)~='string' then error('La etiqueta '..i..' de shape.multi9 debe ser texto.') end
+    local drawing=path
+    if type(path)=='function' then
+      drawing=path(i,n)
+      if type(drawing)~='string' or drawing=='' then error('Falta el dibujo '..i..' de shape.multi9.') end
+      drawing=shape.origin(drawing)
+    end
+    size=size+#prefix+#tag+1+#drawing
+    if size>4194304 then error('La salida de shape.multi9 supera 4 MiB. Reduce la cantidad de figuras.') end
+    a[i+1]=prefix..tag:gsub('^{(.*)}$','%1')..'}'..drawing
+  end
+  return table.concat(a)
+end
+function shape.strip(count,alpha,blur,path,...)
+  if select('#',...)>0 then error('shape.strip admite cantidad, transparencias, desenfoques y dibujo.') end
+  if path==nil then path=shape.rectangle else path=resolve(path) end
+  if type(path)~='string' then error('El dibujo de shape.strip debe ser texto. Recibido '..received(path)..'.') end
+  return native('strip',resolve(count),resolve(alpha),resolve(blur),path)
+end
+local function drawing_scale(scale,tagged,name)
+  scale=resolve(scale)
+  if scale==nil then scale=1 else scale=finite(scale,'La escala de '..name) end
+  if scale<=0 then error('La escala de '..name..' debe ser positiva.') end
+  if not tagged then return scale end
+  if scale>256 then error('La escala de '..name..' con etiquetas ASS no puede superar 256.') end
+  local level=math.max(0,math.round(math.log(scale)/math.log(2)))
+  return 2^level,'\\p'..(level+1)
+end
+local function extra_drawing_tags()
+  local tags=resolve(rawget(_G,'extra_tags'))
+  if tags==nil then return '' end
+  if type(tags)~='string' then error('La variable extra_tags debe contener etiquetas ASS. Recibido '..received(tags)..'.') end
+  return tags
+end
+function shape.animated(duration,step,paths,scale,random)
+  duration=finite(resolve(duration),'La duración de shape.animated')
+  step=finite(resolve(step),'La duración del cuadro de shape.animated')
+  paths,scale=resolve(paths),resolve(scale)
+  if step<=0 then error('La duración del cuadro de shape.animated debe ser mayor que cero.') end
+  if type(paths)~='table' or #paths==0 then error('shape.animated necesita una lista de dibujos.') end
+  if duration<=0 then maxloop(0) return '' end
+  local factor=1
+  if type(scale)=='number' then
+    local size,mode=drawing_scale(scale,true,'shape.animated')
+    factor,scale=size/scale,mode
+  elseif scale~=nil and (type(scale)~='string' or not scale:match('^\\p[1-9]$')) then
+    error('Usa un número o una etiqueta de \\p1 a \\p9 como escala de shape.animated.')
+  end
+  if random~=nil and type(random)~='boolean' then error('La selección aleatoria de shape.animated debe ser true o false.') end
+  if j==1 then list_size(paths,'shape.animated') end
+  local n=math.min(#paths,ceil(duration/step))
+  local idx,frames=j,paths
+  if type(paths[1])=='table' then
+    replay(n)
+    idx,frames=J,paths[J]
+    if type(frames)~='table' or #frames==0 then error('Faltan dibujos en el grupo '..J..' de shape.animated.') end
+    if j==1 then list_size(frames,'shape.animated') end
+    maxloop(#frames)
+  else maxloop(n) end
+  local frame=resolve(frames[random and R(#frames) or j])
+  if type(frame)~='string' then error('Se esperaba un dibujo en el cuadro '..j..' de shape.animated.') end
+  if factor~=1 then frame=shape.ratio(frame,factor) end
+  return native('animated',duration,step,n,idx,frame,scale or '\\p1')
+end
+local trace,previous_trace,trace_count
+function math.bezier(axis,path,...)
+  if axis~=nil and axis~=false and axis~='x' and axis~='y' and axis~='xy' then
+    error('El eje de math.bezier debe ser x, y o xy. Recibido '..received(axis)..'.')
+  end
+  path=resolve(path)
+  if type(path)=='number' then path={path,...} end
+  if type(path)=='table' then return native('bezier',path,module,axis) end
+  if type(path)~='string' or path=='' then error('math.bezier necesita un dibujo o una lista de puntos.') end
+  local scale=sqrt(abs((fx.scale_x or 1)*(fx.scale_y or 1)))
+  local step=(2+(offset_maxspace or 0))/(scale>0 and scale or 1)
+  if step<=0 then step=1 end
+  if not trace or trace.path~=path or trace.step~=step then
+    if previous_trace and previous_trace.path==path and previous_trace.step==step then
+      trace,previous_trace=previous_trace,trace
+    else
+      previous_trace,trace=trace,{path=path,step=step,points=native('trace',path,step)}
+    end
+  end
+  local points=trace.points
+  local count=#points/2
+  if not trace_count or j==1 and trace_count==1 then trace_count=count end
+  maxloop(trace_count)
+  local t=(j-1)*(count-1)/math.max(1,trace_count-1)
+  local k=math.min(floor(t),count-1)
+  local x,y=points[2*k+1],points[2*k+2]
+  if k<count-1 and t>k then
+    x=x+(points[2*k+3]-x)*(t-k)
+    y=y+(points[2*k+4]-y)*(t-k)
+  end
+  if axis=='x' then return x end
+  if axis=='y' then return y end
+  return x,y
+end
+function math.length_bezier(path,...)
+  path=resolve(path)
+  if type(path)=='number' then path={path,...} end
+  return native('length',control_points(path,'math.length_bezier'))
+end
+function shape.length(path,parts)
+  return mapped(path,function(p)
+    if type(p)~='string' or p=='' then error('shape.length necesita un dibujo ASS.') end
+    return native(parts and 'segments' or 'length',p)
+  end)
+end
+function shape.redraw(path,step,section,continued)
+  step=resolve(step)
+  if step==nil then step=2 end
+  if section==nil then section='all' end
+  return mapped(path,function(p)
+    if type(p)~='string' then error('El primer argumento de shape.redraw debe ser un dibujo.') end
+    if continued then p=p:gsub('([mn].*)',function(s) return 'm'..s:sub(2):gsub('[mn]','l') end,1) end
+    return native('redraw',p,step,section)
+  end)
+end
+function math.circle(path)
+  path=resolve(path)
+  if type(path)=='table' then
+    local out={}
+    for k,v in pairs(path) do out[k]={math.circle(v)} end
+    return out
+  end
+  if type(path)~='string' then error('math.circle necesita un dibujo o recorte. Recibido '..received(path)..'.') end
+  local x,y,r=native('circle',path)
+  return x,y,r
+end
+local function path_offset()
+  if fx.offset[1]~=nil then return finite(fx.offset[1],'El desplazamiento de la curva en Actor') end
+  if l.actor:find('=',1,true) then return 0 end
+  return tonumber(l.actor:match('%-?%d+%.?%d*')) or 0
+end
+local function bezier_path(path)
+  path=resolve(path)
+  if path==nil then
+    path=l.raw:match('\\i?clip%b()')
+    if not path and l.width==0 then return nil end
+    path=path or format('m %s %s l %s %s',l.left,l.middle,l.right,l.middle)
+  end
+  if type(path)~='string' then error('text.bezier necesita un dibujo o una lista de dibujos. Recibido '..received(path)..'.') end
+  return path
+end
+local function bezier_mode(mode,limit,name)
+  mode=finite(mode,'El modo de '..name)
+  if mode<1 or mode>limit or mode~=floor(mode) then
+    error('El modo de '..name..' debe ser un entero del 1 al '..limit..'. Recibido '..mode..'.')
+  end
+  return mode
+end
+local function path_position(path,mode,travel,shift)
+  return native('text_bezier',path,val_center-l.left,l.width,mode,(unit.i-1)/math.max(1,unit.n-1),
+    travel or 0,shift or path_offset(),val_center,val_middle)
+end
+local function path_tags(x,y,r) return format('\\pos(%s,%s)\\fr%s',x,y,r) end
+local function path_motion(paths,first,last,mode)
+  local n=list_size(paths,'text.bezier')
+  if n==0 then error('Falta al menos un dibujo en la lista de text.bezier.') end
+  if n>10000 then error('La lista de text.bezier supera los 10000 dibujos.') end
+  if n==1 then return path_tags(path_position(bezier_path(paths[1]),mode)) end
+  local a,b=first or fx.movet_i,last or fx.movet_f
+  if b<a then error('El fin del movimiento de text.bezier es anterior al inicio.') end
+  local start,stop,k=0,fx.dur,1
+  if n>2 then
+    if b==a then error('El intervalo de text.bezier debe ser positivo para recorrer varios tramos.') end
+    if j==1 then maxloop(n-1) end
+    k=j
+    local step=(b-a)/(n-1)
+    a,b=a+(k-1)*step,a+k*step
+    if k>1 then start=a end
+    if k<n-1 then stop=b end
+    retime('fxpretime',start,stop)
+  end
+  local x,y,r=path_position(bezier_path(paths[k]),mode)
+  local xx,yy,rr=path_position(bezier_path(paths[k+1]),mode)
+  a,b=a-start,b-start
+  return format('\\move(%s,%s,%s,%s,%s,%s)\\fr%s\\t(%s,%s,\\fr%s)',x,y,xx,yy,a,b,r,a,b,rr)
+end
+local function slide_path(path,mode,accel,offset)
+  if accel and accel<=0 then error('La aceleración de text.bezier debe ser positiva.') end
+  local step=frame_dur+(offset or 0)
+  if step<=0 then error('El intervalo de la curva debe ser positivo.') end
+  if j==1 then
+    if native('text_bezier',path)<=l.width then return '' end
+    maxloop(ceil(fx.dur/step))
+  end
+  retime('fxpretime',(j-1)*step,math.min(j*step,fx.dur))
+  return path_tags(path_position(path,mode,module^(accel or 1),0))
+end
+function text.bezier(path,mode,accel,offset)
+  path,mode,accel,offset=resolve(path),resolve(mode),resolve(accel),resolve(offset)
+  if mode==nil then mode=fx.offset.Mode end
+  if mode==nil then mode=2 end
+  mode=bezier_mode(mode,6,'text.bezier')
+  if accel~=nil then accel=finite(accel,'El tercer parámetro de text.bezier') end
+  if offset~=nil then offset=finite(offset,'El cuarto parámetro de text.bezier') end
+  if type(path)=='table' then return path_motion(path,accel,offset,(mode-1)%4+1) end
+  path=bezier_path(path)
+  if not path then return '' end
+  local shift
+  if l.effect:find('circle',1,true) and path:match('\\i?clip%b()') then
+    local x,y,r,px,py=native('circle',path)
+    r=r+path_offset()
+    if r<=0 then error('El radio ajustado de text.bezier debe ser positivo.') end
+    local rotation=math.angle(x,y,px,py)-90
+    if fx.offset[2]~=nil then rotation=rotation+finite(fx.offset[2],'El giro del círculo en Actor') end
+    path=shape.displace(shape.rotate(shape.displace(shape.size(shape.circle,2*r),'center'),rotation),x,y)
+    if l.effect:find('icircle',1,true) then path=shape.reverse(path) end
+    shift=0
+  end
+  if mode>=5 then return slide_path(path,mode,accel,offset) end
+  return path_tags(path_position(path,mode,0,shift))
+end
+function math.movebezier(paths,first,last,mode)
+  paths=resolve(paths)
+  if type(paths)=='string' then paths={paths} end
+  if type(paths)~='table' then error('math.movebezier necesita una lista de trayectorias.') end
+  if mode==nil then mode=1 end
+  return text.bezier(paths,bezier_mode(resolve(mode),4,'math.movebezier'),first,last)
+end
+function math.bezier2move(path,mode,accel,offset)
+  if mode==nil then mode=1 end
+  return text.bezier(path,4+bezier_mode(resolve(mode),2,'math.bezier2move'),accel,offset)
+end
+function math.bezier2(path,mode,align,shift,length)
+  path=bezier_path(path)
+  if not path then return length==true and 0 or '' end
+  if length==true then return native('text_bezier',path) end
+  if mode==nil then mode=1 end
+  mode=bezier_mode(resolve(mode),5,'math.bezier2')
+  if align~=nil then
+    align=finite(resolve(align),'La alineación de math.bezier2')
+    if align<1 or align>9 or align~=floor(align) then error('La alineación de math.bezier2 debe ser un entero del 1 al 9.') end
+    path=shape.displace(shape.displace(path,'incenter'),l.center+l.width*((align-1)%3-1)/2,l.middle+l.height*(1-floor((align-1)/3))/2)
+  end
+  if shift==nil then shift=path_offset() else shift=finite(resolve(shift),'El desplazamiento de math.bezier2') end
+  if type(length)=='table' then
+    local total=native('text_bezier',path)
+    local span,n,power=length[1],length[2],length[3]
+    if span==nil then span=total else span=finite(span,'La longitud de math.bezier2') end
+    if span<=0 then error('La longitud de math.bezier2 debe ser positiva.') end
+    span=math.min(span,total)
+    if power==nil or power=='%s' then power=1 end
+    power=finite(power,'La aceleración de math.bezier2')
+    if power<=0 then error('La aceleración de math.bezier2 debe ser positiva.') end
+    local function point(t)
+      t=t^power
+      return native('text_bezier',path,span*t,span,mode,t,t,shift,val_center,val_middle)
+    end
+    if n==nil then return path_tags(point(module)) end
+    n=finite(n,'La cantidad de muestras de math.bezier2')
+    if n<1 or n>10000 or n~=floor(n) then error('Usa de 1 a 10000 muestras enteras en math.bezier2.') end
+    local out={}
+    for i=1,n do out[i]={point((i-1)/math.max(1,n-1))} end
+    return out
+  end
+  if length~=nil and length~=false then error('La longitud de math.bezier2 admite true o una tabla de muestras.') end
+  if mode==5 then
+    local total=native('text_bezier',path)
+    if j==1 then maxloop(ceil(0.68*total)) end
+    return path_tags(native('text_bezier',path,total*module,total,2,0,0,0,val_center,val_middle))
+  end
+  return path_tags(path_position(path,mode,0,shift))
+end
+function shape.insert(a,b)
+  return native('insert',resolve(a) or shape.rectangle,resolve(b) or shape.circle)
+end
+function shape.morphism(n,a,b,power)
+  return native('morph',resolve(n),resolve(a),resolve(b),resolve(power) or 1)
+end
+function shape.noise(path,n,first,last,dx,dy,step,ox,oy,angle,precision)
+  if not _noise or _noise.path~=path or _noise.n~=n or _noise.dx~=dx or _noise.dy~=dy or
+    _noise.first~=first or _noise.last~=last or _noise.step~=step or _noise.ox~=ox or _noise.oy~=oy or _noise.angle~=angle or _noise.precision~=precision then
+    _noise={path=path,n=n,first=first,last=last,dx=dx,dy=dy,step=step,ox=ox,oy=oy,angle=angle,precision=precision,
+      items=native('noise',path,n,first,last,dx,dy,R(),step,ox,oy,angle,precision)}
+  end
+  return _noise.items
+end
+function shape.noise_frame(path,count,scale,pixel,index,last)
+  count=finite(count,'La cantidad de dibujos de shape.noise_frame')
+  if count<1 or count>1024 or count~=floor(count) then
+    error('La cantidad de dibujos de shape.noise_frame debe ser un entero entre 1 y 1024. Recibido '..count..'.')
+  end
+  scale=finite(scale,'La escala de shape.noise_frame')
+  pixel=finite(pixel,'El desplazamiento de shape.noise_frame')
+  if last==nil then last=scale end
+  if index==nil then index=j end
+  index=finite(index,'El índice de shape.noise_frame')
+  if index~=floor(index) then error('El índice de shape.noise_frame debe ser un entero.') end
+  return shape.noise(path,count,scale,last,pixel,pixel)[(index-1)%count+1]
+end
+function shape.jitter(path,n,dx,dy,step)
+  return shape.noise(resolve(path),_ke_number(n),1,1,_ke_number(dx),_ke_number(dy),_ke_number(step),0,0,0,1)
+end
+local wave_keys={phase=true,offset=true,scale_y=true,angle=true,center=true,separate=true,frames=true,origin=true}
+function shape.row(paths,length,gap,extra,...)
+  if select('#',...)>0 then error('shape.row admite dibujos, longitud, separación y separación adicional.') end
+  paths,gap,extra=resolve(paths),resolve(gap),resolve(extra)
+  list_size(paths,'shape.row')
+  if gap==nil then gap=0 end
+  if extra==nil then extra=0 end
+  return native('row',paths,resolve(length),gap,extra,math.random())
+end
+function shape.stairs(steps,width,height,destination,seed,...)
+  if select('#',...)>0 then error('shape.stairs admite pasos, ancho, alto, destino y semilla.') end
+  if seed==nil then seed=math.random() end
+  return native('stairs',resolve(steps),resolve(width),resolve(height),resolve(destination),resolve(seed))
+end
+function shape.bolt(nodes,amplitude,width,seed,...)
+  if select('#',...)>0 then error('shape.bolt admite nodos, amplitud, grosor y semilla.') end
+  seed=resolve(seed)
+  if seed==nil then seed=math.random() end
+  return native('bolt',resolve(nodes),resolve(amplitude),resolve(width),seed)
+end
+function shape.lightning(length,minimum,maximum,height,width,profile,...)
+  if select('#',...)>0 then error('shape.lightning admite longitud, paso mínimo y máximo, amplitud, grosor y perfil.') end
+  profile=resolve(profile)
+  if profile==nil then profile='taper' end
+  return native('lightning',resolve(length),resolve(minimum),resolve(maximum),resolve(height),resolve(width),profile,ratio,math.random())
+end
+function shape.wave(path,step,axis,amplitude,frequency,options,...)
+  if select('#',...)>0 then error('shape.wave admite dibujo, paso, eje, amplitud, frecuencia y opciones.') end
+  local t=resolve(options)
+  if t==nil then t={} end
+  if type(t)~='table' then error('Las opciones de shape.wave deben ir en una tabla.') end
+  for k,v in pairs(t) do
+    if not wave_keys[k] then error('Opción de shape.wave desconocida «'..tostring(k)..'».') end
+    if (k=='center' or k=='separate' or k=='origin') and type(v)~='boolean' then error(k..' debe ser true o false.') end
+  end
+  if axis~='x' and axis~='y' and axis~='xy' then error('Usa el eje "x", "y" o "xy" en shape.wave.') end
+  return native('warp',resolve(path),resolve(step),axis,resolve(amplitude),resolve(frequency),
+    t.phase,t.offset,t.scale_y,t.angle,t.center and 1 or 0,t.separate and 1 or 0,t.frames,t.origin and 1 or 0)
+end
+function shape.twist(path,step,angle) return native('warp',resolve(path),resolve(step),'twist',resolve(angle),1) end
+function shape.radial(path,step,radius) return native('warp',resolve(path),resolve(step),'radial',resolve(radius),1) end
+function shape.do_shape(path,guide,mode,step)
+  path,guide,mode,step=resolve(path),resolve(guide),resolve(mode),resolve(step)
+  if type(path)~='string' or type(guide)~='string' then error('shape.do_shape necesita dos dibujos.') end
+  return native('bend',path,guide,step or 2,mode or 1,0)
+end
+function shape.filter(path,spacing,...)
+  path=resolve(path)
+  if type(path)=='table' then
+    local output={}
+    for i,s in ipairs(path) do output[i]=shape.filter(s,spacing,...) end
+    return output
+  end
+  if type(path)~='string' then error('El primer argumento de shape.filter debe ser un dibujo.') end
+  local filters={...}
+  if type(spacing)=='function' and not filters[1] then filters={spacing} spacing=nil end
+  if type(filters[1])=='table' then filters=filters[1] end
+  spacing=resolve(spacing) or 0
+  if type(spacing)~='number' then error('El espaciado de shape.filter debe ser un número.') end
+  if spacing~=0 then path=native('redraw',path,abs(spacing),'filter') end
+  if path=='' then return '' end
+  shape.info(path)
+  for i,f in ipairs(filters) do
+    if type(f)=='string' then path=shape.do_shape(path,f)
+    elseif type(f)=='table' then path=shape.do_shape(path,f[1],f[2])
+    elseif type(f)=='function' then
+      Cx,Cy,Pn,Pk=c_shape,m_shape,n_points,0
+      path=path:gsub('(%-?%d+%.?%d*)%s+(%-?%d+%.?%d*)',function(x,y)
+        x,y=tonumber(x),tonumber(y)
+        Pk=Pk+1
+        Mx,My,Mp=(y-miny)/math.max(h_shape,0.01),(x-minx)/math.max(w_shape,0.01),(Pk-1)/math.max(1,Pn-1)
+        if _filter_angle then
+          Ac,Dc=math.angle(Cx,Cy,x,y),math.distance(Cx,Cy,x,y)
+          Ao,Do=math.angle(x,y),math.distance(x,y)
+        end
+        x,y=f(x,y)
+        if type(x)~='number' or type(y)~='number' or x~=x or y~=y or abs(x)>2147483647 or abs(y)>2147483647 then
+          error('El filtro '..i..' de shape.filter debe devolver dos coordenadas finitas en el punto '..Pk..'.')
+        end
+        return format('%.2f %.2f',x,y)
+      end)
+    else error('El filtro '..i..' de shape.filter debe ser una función o un dibujo.') end
+    shape.info(path)
+  end
+  return path
+end
+function text.to_shape(str,scale,tags,offset)
+  str=resolve(str)
+  if str==nil then str=val_text end
+  if type(str)~='string' then error('text.to_shape necesita texto. Recibido '..received(str)..'.') end
+  local size,mode=drawing_scale(scale,tags,'text.to_shape')
+  str=str:gsub(' +$','')
+  local path=_paths[str]
+  if not path then
+    local width,height
+    path,width,height=native('outline',str)
+    _paths[str]=path
+    measures[str]={width,height}
+  end
+  if path~='' and not offset then
+    local saved=_centered[str]
+    if not saved then
+      local _,_,w,h=native('info',path)
+      saved=shape.displace(path,(w-aegisub.width(str))/2,(h-aegisub.height(str))/2)
+      _centered[str]=saved
+    end
+    path=saved
+  end
+  if path=='' then return '' end
+  if size~=1 then path=shape.ratio(path,size) end
+  if tags then return '{'..mode..extra_drawing_tags()..'}'..path end
+  return path
+end
+function text.bord_to_shape(s,scale,tags,border)
+  local size,mode=drawing_scale(scale,tags,'text.bord_to_shape')
+  border=resolve(border)
+  if border==nil then border=l.outline end
+  local radius=finite(border,'El grosor de text.bord_to_shape')*size/2
+  local path=native('stroke',text.to_shape(s,size),radius)
+  if tags and path~='' then return '{'..mode..extra_drawing_tags()..'}'..path end
+  return path
+end
+function text.to_clip(s,relative,inverse,scale)
+  s=resolve(s)
+  if s==nil then s=val_text end
+  local path=text.to_shape(s,scale,nil,true)
+  if path=='' then return '' end
+  local block=s:match('%b{}')
+  if block then
+    local angle
+    block=block:gsub('\\t%b()','')
+    for raw in block:gmatch('\\frz?([+%-]?[%d%.]+)') do
+      angle=finite(raw,'El ángulo de text.to_clip')
+    end
+    if angle and angle~=0 then path=shape.rotate(path,angle,'center') end
+  end
+  local x,y=val_left,val_top
+  if not relative then x,y=fx.move_l1 or fx.pos_l,fx.move_t1 or fx.pos_t end
+  return (inverse and '\\iclip(' or '\\clip(')..shape.displace(path,x,y)..')'..extra_drawing_tags()
+end
+function shape.scatter(path,points,...)
+  if select('#',...)>0 then error('shape.scatter admite un dibujo y una lista de posiciones.') end
+  path=resolve(path)
+  if type(path)~='string' then error('El dibujo de shape.scatter debe ser texto. Recibido '..received(path)..'.') end
+  return native('scatter',path,resolve(points))
+end
+function text.highlights(count,alpha,colors,options,...)
+  if select('#',...)>0 then error('text.highlights admite cantidad, transparencia, colores y opciones.') end
+  local n=finite(resolve(count),'La cantidad de luces de text.highlights')
+  if n<1 or n>1024 or n~=floor(n) then error('La cantidad de luces de text.highlights debe ser un entero del 1 al 1024. Recibido '..n..'.') end
+  alpha=finite(resolve(alpha),'La transparencia de text.highlights')
+  if alpha<0 or alpha>255 then error('La transparencia de text.highlights debe estar entre 0 y 255. Recibido '..alpha..'.') end
+  colors,options=resolve(colors),resolve(options)
+  if options==nil then options={} end
+  if type(options)~='table' then error('Las opciones de text.highlights deben estar en una tabla.') end
+  for k in pairs(options) do
+    if k~='x' and k~='y' and k~='scale' and k~='width' and k~='height' and k~='blur' then
+      error('Opción desconocida en text.highlights. Recibido '..tostring(k)..'.')
+    end
+  end
+  if options.scale~=nil and type(options.scale)~='boolean' then error('La opción scale de text.highlights requiere true o false.') end
+  local function range(key,a,b)
+    local values=options[key]
+    if values==nil then return a,b end
+    local label=key..' de text.highlights'
+    if list_size(values,label)~=2 then error(label..' requiere un mínimo y un máximo.') end
+    local low,high=finite(values[1],label),finite(values[2],label)
+    if low<0 or (key~='blur' and low==0) or high<low then error('Revisa el mínimo y el máximo de '..label..'.') end
+    return low,high
+  end
+  local w1,w2=range('width',20,100)
+  local h1,h2=range('height',20,50)
+  local b1,b2=range('blur',2.5,6.5)
+  local dx=options.x==nil and 50 or finite(options.x,'X de text.highlights')
+  local dy=options.y==nil and 12 or finite(options.y,'Y de text.highlights')
+  local size,spread=R,Rs
+  if options.scale then size,spread=Rr,Rrs end
+  if type(colors)=='table' then
+    colors=palette(colors,false)
+  elseif type(colors)~='string' then error('Indica etiquetas o una lista de colores en text.highlights.') end
+  local points={}
+  local prefix=text.to_clip()
+  for i=1,n do
+    local tags=colors
+    if type(colors)=='table' then tags='\\1c'..tag.ipol(Rc(0,0.9),colors) end
+    if i==1 then tags=prefix..tags..'\\1a'..alpha end
+    tags=tags..'\\blur'..Rd(b1,b2)
+    if i==1 then tags=tags..'\\p1' end
+    local w,h=size(w1,w2),size(h1,h2)
+    points[i]={spread(dx),spread(dy),w,h,tags}
+  end
+  return shape.scatter(shape.circle,points)
+end
+function text.percent(reverse,duration,scale,...)
+  if select('#',...)>0 then error('text.percent admite dirección, duración y escala.') end
+  if duration==nil then duration=math.max(0,fx.dur) end
+  if scale==nil then scale=l.scale_x end
+  return native('percent',resolve(reverse),resolve(duration),resolve(scale))
+end
+local function sweep_palette(colors)
+  if colors==nil then return {text.color1,shape.color1,shape.color3,shape.color4} end
+  return palette(colors,false)
+end
+function text.sweep(value,step,width,reverse,colors,...)
+  if select('#',...)>0 then error('text.sweep admite texto, paso, ancho, dirección y colores.') end
+  step=finite(resolve(step),'El intervalo de text.sweep')
+  if step<=0 then error('El intervalo de text.sweep debe ser positivo.') end
+  value=resolve(value)
+  if type(value)~='string' then error('text.sweep necesita el texto que se va a animar.') end
+  return native('sweep',value,step,resolve(width),math.max(0,ceil(fx.dur/step)),resolve(reverse),sweep_palette(colors),0)
+end
+function shape.sweep(count,step,width,height,reverse,colors,...)
+  if select('#',...)>0 then error('shape.sweep admite cantidad, paso, ancho, alto, dirección y colores.') end
+  return native('sweep',nil,resolve(step),resolve(width),resolve(count),resolve(reverse),sweep_palette(colors),resolve(height))
+end
+local function position(x,y)
+  local x1,y1=x+fx.move_x1-fx.pos_x,y+fx.move_y1-fx.pos_y
+  if Nmove>=2 then
+    return native('particle_position',x1,y1,x+fx.move_x2-fx.pos_x,y+fx.move_y2-fx.pos_y,fx.movet_i,fx.movet_f)
+  end
+  return native('particle_position',x1,y1)
+end
+local particle_tags=''
+local function dot(s,path,step,mode,seed,filter,scale,as_table,drawing,sample)
+  local outline=mode==0
+  local stride=outline and 2 or 3
+  s,scale=resolve(s),resolve(scale)
+  if s==nil and not drawing then s=val_text end
+  if type(s)~='string' then error('La conversión a píxeles requiere texto o un dibujo.') end
+  if scale==nil then scale=1 else scale=finite(scale,'La escala de los píxeles') end
+  if scale<=0 then error('La escala de los píxeles debe ser positiva.') end
+  local ox,oy=0,0
+  if scale~=1 then ox,oy=(scale-1)*aegisub.width(s)*0.5,(scale-1)*l.height*0.5 end
+  local align=not as_table and not drawing and mode==1 and (path==nil or path==shape.pixel)
+  if j==1 or not _dots then
+    if type(mode)~='function' and (type(mode)~='number' or mode<0 or mode>5 or mode~=floor(mode)) then
+      error('Elige un modo del 1 al 5 o una función para text.to_pixels.')
+    end
+    if seed~=nil and finite(seed,'El espaciado de los píxeles')<=0 then error('El espaciado de los píxeles debe ser mayor que cero.') end
+    if sample~=nil and sample<=0 then error('El muestreo de text.particles debe ser mayor que cero.') end
+    if filter~=nil and type(filter)~='function' then error('El filtro de píxeles debe ser una función.') end
+    local source=drawing and s or text.to_shape(s,scale,nil,true)
+    local gx,gy
+    if align then
+      gx,gy=fx.move_l1-ox,fx.move_t1-oy
+    end
+    _dots=native('pixels',source,outline and 'stroke' or 'fill',step,sample,sample and math.random(),gx,gy)
+    if drawing then
+      local _,_,w,h=native('info',source)
+      _dots.w,_dots.h=w,h
+    end
+    if not as_table then maxloop(#_dots/stride) end
+    _px,_filter_points=nil,nil
+    if mode==5 then
+      _px={}
+      for i=1,5 do _px[2*i-1],_px[2*i]=Rrs(20,50),Rrs(20,50) end
+    end
+  end
+  if not outline and not align then ox,oy=ox+0.5,oy+0.5 end
+  local left,top=fx.pos_l-ox,fx.pos_t-oy
+  if drawing then
+    left,top=fx.pos_x-_dots.w/2,fx.pos_y-_dots.h/2
+    ox,oy=-0.5,-0.5
+  end
+  if as_table then
+    local points={x={},y={},a={}}
+    for i=1,#_dots/stride do
+      local k=(i-1)*stride
+      points.x[i],points.y[i]=_dots[k+1]-ox,_dots[k+2]-oy
+      points.a[i]=format('&H%02X&',_dots[k+3] or 0)
+    end
+    return points
+  end
+  local k=(j-1)*stride
+  if not _dots[k+2] or seed and R(seed)~=1 then return '' end
+  local x,y=left+_dots[k+1],top+_dots[k+2]
+  local pos=position(x,y)
+  local transparency=outline and '' or format('\\1a&H%02X&',_dots[k+3])
+  if type(mode)=='number' and mode>=2 then
+    local dx,dy
+    if mode==5 then
+      dx,dy=native('bezier',_px,Rc(0,1))
+      dx,dy=dx+Rrs(6),dy+Rrs(6)
+    else
+      local angle=math.angle(fx.move_x1,fx.move_y1,x,y)
+      dx=math.polar(angle,(40+Rs(6))*ratio,'x')
+      dy=math.polar(angle,(40+Rs(6))*ratio,'y')
+      if mode==3 then dx,dy=0.75*dx,1.55*dy end
+      if mode==4 then dx,dy=1.25*dx,0.35*dy+20*R(-1,1)*ratio end
+    end
+    pos=native('particle_move',x,y,fx.move_x1+dx,fx.move_y1+dy)
+  end
+  if type(mode)=='function' then filter=mode end
+  if type(filter)=='function' then
+    if not _filter_points then
+      _filter_points={}
+      for i=1,#_dots/stride do
+        local b=(i-1)*stride
+        _filter_points[i]={x=left+_dots[b+1],y=top+_dots[b+2],a=not outline and format('&H%02X&',_dots[b+3]) or nil}
+      end
+    end
+    local value=filter(_filter_points)
+    if not value then return '' end
+    if type(value)=='string' then pos=value
+    elseif value~=true then error('El filtro de píxeles debe devolver etiquetas, true o false.') end
+  end
+  path=resolve(path)
+  if type(path)=='table' then
+    if #path==0 then error('La lista de dibujos para los píxeles está vacía.') end
+    path=path[(j-1)%#path+1]
+  end
+  if path~=nil and type(path)~='string' then error('La partícula debe ser un dibujo ASS.') end
+  fx.pos_x,fx.pos_y=x,y
+  local defaults=native('particle_defaults',particle_tags,type(mode)=='number' and mode>=2 and 1 or 0)
+  return '{'..pos..transparency..defaults..'\\p1'..extra_drawing_tags()..'}'..(path or shape.pixel)
+end
+function shape.to_pixels(s,path,seed,filter,as_table)
+  return dot(s,path,1,1,seed,filter,1,as_table,true)
+end
+function shape.bord_to_pixels(s,path,step,seed,filter)
+  return dot(s,path,resolve(step) or 2,0,seed,filter,1,false,true)
+end
+function text.bord_to_pixels(s,path,step,seed,filter,scale) return dot(s,path,step or 2,0,seed,filter,scale) end
+function text.to_pixels(s,mode,path,space,scale,as_table)
+  if mode==nil then mode=1 end
+  if mode==0 then error('Usa text.bord_to_pixels para generar el contorno.') end
+  return dot(s,path,1,mode,space,nil,scale,as_table)
+end
+function text.particles(s,mode,path,sample,scale)
+  if mode==0 then error('Usa text.bord_to_pixels para generar el contorno.') end
+  return dot(s,path,1,mode,nil,nil,scale,false,false,finite(sample,'El muestreo de text.particles'))
+end
+function text.deformed(s,power,pixels,axis)
+  power,pixels,axis=resolve(power) or 2,resolve(pixels) or l.height,resolve(axis) or 'x'
+  local px,amp=power,pixels
+  if type(axis)=='table' then px,amp=axis[1],axis[2] end
+  if type(power)~='number' or type(pixels)~='number' or type(px)~='number' or type(amp)~='number' then
+    error('text.deformed requiere una frecuencia y una amplitud numéricas.')
+  end
+  local path=text.to_shape(s)
+  if path=='' then return '' end
+  if axis=='x' then return '{\\p1}'..shape.wave(path,6,'y',-pixels,power) end
+  if axis=='y' then return '{\\p1}'..shape.wave(path,6,'x',pixels,power) end
+  local result=shape.filter(path,6,function(x,y)
+    local dx,dy=0,0
+    if axis~='x' then dx=amp*sin((y-miny)/math.max(0.001,h_shape)*px*pi) end
+    if axis~='y' then dy=-pixels*sin((x-minx)/math.max(0.001,w_shape)*power*pi) end
+    return x+dx,y+dy
+  end)
+  return result~='' and '{\\p1}'..result or ''
+end
+local function gradient(vertical,...)
+  local step=tonumber(fx.offset[1]) or 2
+  if step<=0 then step=2 end
+  local n=math.max(1,ceil((vertical and val_height or val_width)/step))
+  if n>8192 then error('Demasiadas bandas de color.') end
+  local colors=table.ipol({...},n)
+  local rect=shape.size(shape.rectangle,vertical and ceil(val_width) or step,vertical and step or ceil(val_height))
+  local suffix=vertical and '{\\p0}\\N' or ''
+  local parts={}
+  for i,v in ipairs(colors) do parts[i]='{\\1c'..v..'\\p1}'..rect..suffix end
+  return '{'..text.to_clip()..'\\bs0}'..table.concat(parts)
+end
+function text.gradienth(...) return gradient(false,...) end
+function text.gradientv(...) return gradient(true,...) end
+function shape.trajectory(n,low,high)
+  return native('trajectory',resolve(n) or line.dur/720,resolve(low) or 10*ratio,resolve(high) or 20*ratio,R())
+end
+function shape.Strajectory(n,r)
+  r=resolve(r)
+  return native('Strajectory',resolve(n) or line.dur/820,r==nil and 0.75*val_height or r,0,R())
+end
+function shape.Ltrajectory(length,step,height)
+  return native('Ltrajectory',resolve(length) or xres-val_center,resolve(step) or xres/4,resolve(height) or 40*ratio,R())
+end
+function shape.smove(path,t1,t2,relative,...)
+  if select('#',...)>0 then error('shape.smove admite trayectoria, inicio, fin y posición relativa.') end
+  path=resolve(path)
+  if type(path)=='table' then
+    local n=list_size(path,'Las coordenadas de shape.smove')
+    if n~=4 and n~=6 and (n<8 or (n-2)%6~=0) then
+      error('En shape.smove usa 4 coordenadas para una recta, 6 para una curva o un origen y grupos de 6 para Bézier.')
+    end
+    local points={}
+    for i=1,n do points[i]=finite(path[i],'La coordenada '..i..' de shape.smove') end
+    if n==6 then points={points[1],points[2],points[3],points[4],points[3],points[4],points[5],points[6]} end
+    path='m '..points[1]..' '..points[2]..(n==4 and ' l ' or ' b ')..table.concat(points,' ',3)
+  elseif type(path)~='string' or path=='' then
+    error('shape.smove necesita una trayectoria o una lista de coordenadas.')
+  end
+  t1,t2=movement_span(t1,t2,'shape.smove')
+  relative=resolve(relative)
+  if relative==0 or relative==1 then relative=relative==1 end
+  if relative~=nil and type(relative)~='boolean' then
+    error('Usa true o false para la posición relativa de shape.smove. Recibido '..received(relative)..'.')
+  end
+  return motion('smove',path,t1,t2,relative and 1 or 0,3.15*ratio)
+end
+
+function shape.movevc(path,mode,w,h,px,py,dx,dy,t1,t2)
+  w,h=resolve(w),resolve(h)
+  if not tonumber(w) or w<=0 then w=val_width end
+  if not tonumber(h) or h<=0 then h=val_height end
+  path=resolve(path)
+  if not _shards or _shards.path~=path or _shards.w~=w or _shards.h~=h then
+    _shards=shape.divide(shape.size(shape.displace(path,'origin'),w,h))
+    _shards.path,_shards.w,_shards.h=path,w,h
+  end
+  if #_shards==0 then error('shape.movevc requiere una figura con contornos') end
+  if mode=='loops' or mode=='loop' then return #_shards end
+  if mode=='shape' then return _shards[j] end
+  maxloop(#_shards)
+  px,py=(resolve(px) or fx.move_x1)-w/2,(resolve(py) or fx.move_y1)-h/2
+  dx,dy=resolve(dx) or fx.move_x2-fx.move_x1,resolve(dy) or fx.move_y2-fx.move_y1
+  return format('\\clip(%s)\\movevc(%s,%s,%s,%s,%s,%s)',_shards[j],px,py,px+dx,py+dy,
+      resolve(t1) or fx.movet_i,resolve(t2) or fx.movet_f)
+end
+function text.do_shape(s,path,scale,mode,tags,step)
+  local size,level=drawing_scale(scale,tags,'text.do_shape')
+  path,s,mode,step=resolve(path),resolve(s),resolve(mode),resolve(step)
+  if path==nil then path=format('m %s %s l %s %s',val_left,val_bottom,val_right,val_bottom) end
+  if s==nil then s=val_text end
+  if mode==nil then mode=1 end
+  if step==nil then step=2 else step=finite(step,'El paso de text.do_shape') end
+  if step<0 then error('El paso de text.do_shape no puede ser negativo.') end
+  local source=text.to_shape(s,size,nil,true)
+  if source=='' then return '' end
+  local result=native('bend',source,shape.ratio(path,size),step*size,mode,path_offset()*size,aegisub.width(s)*size)
+  if tags and result~='' then return '{\\an7'..position(0,0)..level..extra_drawing_tags()..'}'..result end
+  return result
+end
+function text.upper(s) return native('kana',resolve(s) or l.raw,'upper') end
+function text.lower(s) return native('kana',resolve(s) or l.raw,'lower') end
+function text.remove_tags(s) return ((resolve(s) or l.raw):gsub('%b{}','')) end
+function text.syl2hiragana(s) return native('kana',s or val_text,'hira') end
+function text.syl2katakana(s) return native('kana',s or val_text,'kata') end
+function text.kana2romaji(s) return native('kana',s or val_text,'roma') end
+local function converted(item,kind)
+  local t={}
+  for k,v in pairs(item) do t[k]=v end
+  if _full_kana then
+    t.text,t.text_stripped=line[kind],line[kind..'_stripped']
+  else
+    t.text=native('kana',item.text,kind)
+    t.text_stripped=t.text
+  end
+  return t
+end
+local function mask(item)
+  local start=line.start_time+item.start_time-fx.start_time
+  local stop=start+item.dur
+  if stop<=0 or start>=fx.dur then return '' end
+  local hide='\\1a&HFF&\\3a&HFF&\\4a&HFF&'
+  if start>0 then hide=format('\\t(%s,%s,%s)',start,start,hide) end
+  if stop>=fx.dur then return hide end
+  return hide..format('\\t(%s,%s,%s)',stop,stop,text.alpha)
+end
+line_subindex=setmetatable({}, {__index=function(_,i) return native('ordinal',i) end})
+local function other_line(t,i)
+  local item=native('line',i)
+  if not item then return end
+  item.syl=item.kara
+  item.start,item['end'],item.x,item.y=item.start_time,item.end_time,item.center,item.middle
+  t[i]=item
+  return item
+end
+
+local function actor_options(source)
+  local values={}
+  if #source>4096 then return values end
+  for token in source:gmatch('[^,;]+') do
+    local key,v=token:match('^%s*([%a_][%w_]*)%s*=%s*(.-)%s*$')
+    local index=token:match('^%s*%[(%d+)%]%s*=')
+    if index then
+      key=tonumber(index)
+      v=token:match('=%s*(.-)%s*$')
+    end
+    if not key then
+      v=token:match('^%s*(.-)%s*$')
+      if tonumber(v) or v:match('^".*"$') or v:match("^'.*'$") then key=#values+1 end
+    end
+    if key then
+      local quoted=v:match('^"(.*)"$') or v:match("^'(.*)'$")
+      if quoted then values[key]=quoted
+      elseif v=='true' or v=='false' then values[key]=v=='true'
+      elseif v~='nil' then values[key]=tonumber(v) or v end
+    end
+  end
+  return values
+end
+local line_options
+function _line()
+  line_options=actor_options(line.actor)
+  _paths,_centered,measures={},{},{}
+  l,L,ii,l_counter,maxil_count=line,line,line.index,line.i,line.n
+  l.start,l['end'],l.x,l.y=l.start_time,l.end_time,l.center,l.middle
+  for key,v in pairs(l) do _G['l_'..key]=v end
+  line.syl=line.kara
+  for i=1,line.furi.n do
+    local r=line.furi[i]
+    r.syl=line.kara[r.syl_index]
+  end
+  linefx=setmetatable({[ii]=line}, {__index=other_line})
+  if _use_kana then
+    line.hira_stripped=text.syl2hiragana(line.text_stripped)
+    line.kata_stripped=text.syl2katakana(line.text_stripped)
+    line.roma_stripped=text.kana2romaji(line.text_stripped)
+    line.hira=text.syl2hiragana(line.raw)
+    line.kata=text.syl2katakana(line.raw)
+    line.roma=text.kana2romaji(line.raw)
+  end
+  for k,v in pairs(_textstyle) do text[k]=v end
+  for k,v in pairs(_shapestyle) do shape[k]=v end
+  var.line=nil var.word=nil var.syl=nil
+end
+local function relative_time(item,base,i,n)
+  local offset=base.start_time
+  return setmetatable({start_time=item.start_time-offset,mid_time=item.mid_time-offset,end_time=item.end_time-offset,
+    i=i or 1,n=n or 1},{__index=item})
+end
+function _unit(item,si,wi,kind,xc,yc)
+  _dots,_noise=nil,nil
+  unit=item
+  local count=kind=='word' and item.wn or _char_count
+  char=kind=='char' and item or setmetatable({i=1,n=count},{__index=item})
+  syl=kind=='syl' and item or line.kara[si] or item
+  word=kind=='word' and item or line.word[wi] or item
+  furi=item
+  if kind=='furi' then furi.syl=syl end
+  if _use_kana then
+    hira,kata,roma=converted(item,'hira'),converted(item,'kata'),converted(item,'roma')
+  end
+  sylchar=relative_time(char,syl,char.si,char.sn)
+  wordchar=relative_time(char,word,char.wi,char.wn)
+  wordsyl=relative_time(syl,word,syl.wi,syl.wn)
+
+  val_width,val_height,val_text,val_i,val_n,val_center,val_middle=item.width,item.height,item.text,item.i,item.n,item.center,item.middle
+  val_left,val_right,val_top,val_bottom=item.left,item.right,item.top,item.bottom
+  val_si,val_sn,val_wi,val_wn=1,1,1,1
+  if kind=='syl' then val_wi,val_wn=math.max(1,item.wi),math.max(1,item.wn) end
+  if kind=='char' then val_si,val_sn,val_wi,val_wn=sylchar.i,sylchar.n,wordchar.i,wordchar.n end
+  x,y,Nmove=xc,yc,1
+  fx={pos_x=x,pos_y=y,pos_l=x-val_width/2,pos_r=x+val_width/2,pos_t=y-val_height/2,pos_b=y+val_height/2,
+      start_time=line.start_time,end_time=line.end_time,dur=line.dur,layer=line.layer,sizex=line.scale_x,sizey=line.scale_y,
+      move_x1=x,move_y1=y,move_x2=x,move_y2=y,movet_i=0,movet_f=line.dur,
+      offset={},loop_v=1,loop_h=1,loop_3=1,maxloop_fx=1,replay_fx=1}
+  for k,v in pairs(line_options) do fx.offset[k]=v end
+  fx.move_l1,fx.move_t1,fx.move_r1,fx.move_b1=fx.pos_l,fx.pos_t,fx.pos_r,fx.pos_b
+  fx.move_l2,fx.move_t2,fx.move_r2,fx.move_b2=fx.pos_l,fx.pos_t,fx.pos_r,fx.pos_b
+  if not var.syl or si~=last_si then var.syl=nil end
+  if wi~=last_wi then var.word=nil end
+  last_si,last_wi=si,wi
+  effectboard,headboard,actorboard=nil,nil,nil
+end
+function _ke_members(path,key)
+  local t=_G
+  for part in path:gmatch('[%w_]+') do
+    if type(t)~='table' then return '' end
+    t=rawget(t,part)
+  end
+  if type(t)~='table' or rawget(t,key)~=nil then return '' end
+  if t==char and t~=unit and type(unit)=='table' then
+    if rawget(unit,key)~=nil then return '' end
+    t=unit
+  end
+  local list={}
+  for k in next,t do
+    if type(k)=='string' and #k<=128 then list[#list+1]=k end
+    if #list==256 then break end
+  end
+  return #list>0 and table.concat(list,' ') or '?'
+end
+function _ke_choice(value,name)
+  if value~=nil then return value end
+  local path,key=name:match('^([%w_.]+)%.([%w_]+)$')
+  local fields=_ke_members(path,key)
+  if fields~='' then return native('member',path,key,fields) end
+end
+local switches={oscill_default=true,oscill_random=true,fxgroup=true,random_loop=true}
+function _ke_reference(value)
+  if value==nil then error('La referencia de la asignación no tiene valor (nil).') end
+  return value
+end
+function _ke_variable(value,key,row,part)
+  if switches[key] and type(value)~='boolean' then
+    _ke_line,_ke_part=row,part
+    error('La variable '..key..' debe ser true o false. Recibido '..received(value)..'.')
+  end
+  if key=='random_mode' then
+    _ke_line,_ke_part=row,part
+    if value==nil then error('random_mode necesita un modo entre comillas o false para desactivarlo.') end
+    check_mode(value)
+  end
+  if type(value)=='number' and (value~=value or value==math.huge or value==-math.huge) then
+    _ke_line,_ke_part=row,part
+    error('La variable '..key..' debe tener un valor finito. Revisa el divisor y los límites.')
+  end
+  return value
+end
+function _ke_table(t)
+  for key,value in pairs(t) do _ke_variable(value,tostring(key),0) end
+  return t
+end
+function _setup(rep,reps)
+  split_seed=nil
+  trace,previous_trace,trace_count=nil,nil,nil
+  fxgroup=true
+  j,maxj,J,maxJ,loop_h=1,1,rep,reps,1
+  module,module1,module2,moduler,modulec3s,modulec3w,modules3w=0,0,0,(rep-1)/math.max(1,reps-1),0,0,0
+  configured_loops=false
+  local t=_vars()
+  for k,v in pairs(t) do
+    if type(k)=='string' then _G[k]=v end
+  end
+  var.once=var.once or t
+  var.line=var.line or t
+  var.word=var.word or t
+  var.syl=var.syl or t
+  if J==1 then var.rep=t end
+  var.char,var.furi,var.loop=t,t,t
+  if fxgroup==false then return {1,maxJ,1} end
+  if configured_loops then return {maxj,maxJ} end
+  local counts=_loops()
+  loop_h=ceil((counts[1] or 1)*(val_width+2*L.outline)/math.max(1,val_height+2*L.outline))
+  if counts[2] then counts=_loops() end
+  maxloop(counts[1],counts[2],counts[3])
+  return {maxj,maxJ}
+end
+function _params(idx,total,m,m1,m2)
+  j,maxj,module,module1,module2=idx,total,m,m1,m2
+  if _repeat_vars then var.loop=_vars() end
+  _timing()
+  syl.syl_start=line.start_time+syl.start_time-fx.start_time
+  syl.syl_end=syl.syl_start+syl.dur
+  char.syl_start=line.start_time+char.start_time-fx.start_time
+  char.syl_end=char.syl_start+char.dur
+  char.char_start,char.char_end=char.syl_start,char.syl_end
+  word.word_start=line.start_time+word.start_time-fx.start_time
+  word.word_end=word.word_start+word.dur
+  if _use_mask then
+    without={syl=mask(syl),word=mask(word),char=mask(char),furi=mask(furi)}
+  end
+  local x0,y0=_center()
+  fx.center_x,fx.center_y=x0[1],y0[1]
+  local a,b,sx,sy=_curve()
+  fx.scale_x,fx.scale_y,offset_maxspace=sx[1],sy[1],sx[2]
+  s=(a[1] or 0)+m*((b[1] or 1)-(a[1] or 0))
+  local px,py=_point()
+  return {x0[1],y0[1],sx[1],sy[1],px,py}
+end
+function _prefix()
+  local w,h=val_width,val_height
+  val_width,val_height=line.width,line.height
+  local result=_head()
+  val_width,val_height=w,h
+  return result
+end
+function _motion(xx,yy)
+  x,y,fx.pos_x,fx.pos_y=xx,yy,xx,yy
+  fx.pos_l,fx.pos_r,fx.pos_t,fx.pos_b=x-val_width/2,x+val_width/2,y-val_height/2,y+val_height/2
+  local z,a,layer=_size()
+  fx.sizex,fx.sizey=z[1] or l.scale_x,z[2] or z[1] or l.scale_y
+  fx.layer=layer[1] or l.layer
+  local dx,dy,dt=_move()
+  Nmove=math.max(#dx,#dy)
+  local x1,y1=dx[1] or x,dy[1] or y
+  local x2,y2=dx[2] or x1,dy[2] or y1
+  fx.move_x1,fx.move_y1,fx.move_x2,fx.move_y2=x1,y1,x2,y2
+  fx.move_l1,fx.move_r1,fx.move_t1,fx.move_b1=x1-val_width/2,x1+val_width/2,y1-val_height/2,y1+val_height/2
+  fx.move_l2,fx.move_r2,fx.move_t2,fx.move_b2=x2-val_width/2,x2+val_width/2,y2-val_height/2,y2+val_height/2
+  fx.movet_i,fx.movet_f=dt[1] or 0,dt[2] or fx.dur
+  local extra=table.concat(_tags())
+  particle_tags=extra
+  local result=_result()
+  particle_tags=''
+  if fxgroup==false then return {[17]=maxJ,[21]=1} end
+  local value=result
+  return {fx.start_time,fx.end_time,fx.layer,a[1] or 0,x1,y1,x2,y2,dt[1],dt[2],math.max(#dx,#dy),z[1],z[2],
+    value,extra,maxj,maxJ,actorboard,effectboard,headboard}
+end
+"#],"")
+}

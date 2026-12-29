@@ -1,0 +1,203 @@
+namespace kite
+
+@derive(Copy)
+priv struct CubicAxis {
+    priv a: f64
+    priv b: f64
+    priv c: f64
+    priv d: f64
+}
+
+priv fn polynomial(a: f64,b: f64,c: f64,d: f64) -> CubicAxis {
+    CubicAxis { a:a,b:3.0*(b-a),c:3.0*(a-2.0*b+c),d:d+3.0*(b-c)-a }
+}
+
+priv fn CubicAxis.at_time(axis: CubicAxis,t: f64) -> f64 {
+    ((axis.d*t+axis.c)*t+axis.b)*t+axis.a
+}
+
+priv fn CubicAxis.slope(axis: CubicAxis,t: f64) -> f64 {
+    (3.0*axis.d*t+2.0*axis.c)*t+axis.b
+}
+
+priv struct Span {
+    priv x: CubicAxis
+    priv y: CubicAxis
+    priv start: f64
+    priv stop: f64
+    priv distances: [f64;9] = [0.0;9]
+}
+
+priv fn Span.speed(s: Span,t: f64) -> f64 {
+    let dx=s.x.slope(t)
+    let dy=s.y.slope(t)
+    std.f64.sqrt(dx*dx+dy*dy)
+}
+
+priv fn Span.integral(s: Span,t: f64,steps: u64) -> f64 {
+    let h=t/steps.to_f64()
+    let sum=s.speed(0.0)+s.speed(t)
+    for i in 1..steps {
+        let weight=if i%2==0 { 2.0 } else { 4.0 }
+        sum+=weight*s.speed(i.to_f64()*h)
+    }
+    sum*h/3.0
+}
+
+priv fn Span.value(s: Span,position: f64) -> (f64,f64,f64) {
+    let distance=position-s.start
+    let k:u64=1
+    while k<8 && s.distances[k]<distance { k+=1 }
+    let base=s.distances[k-1]
+    let span=s.distances[k]-base
+    let f=if span>0.0 { ((distance-base)/span).clamp(0.0,1.0) } else { 0.0 }
+    let t=((k-1).to_f64()+f)/8.0
+    let dx=s.x.slope(t)
+    let dy=s.y.slope(t)
+    if dx==0.0 && dy==0.0 {
+        let near=if t>0.5 { t-0.000001 } else { t+0.000001 }
+        dx=s.x.slope(near)
+        dy=s.y.slope(near)
+    }
+    let angle=if dy==0.0 && dx>=0.0 { 0.0 } else { std.f64.atan2(-dy,dx)*180.0/std.f64.PI }
+    (s.x.at_time(t),s.y.at_time(t),angle)
+}
+
+pub struct TextPath {
+    priv path: str = ""
+    priv spans: Vec<Span> = []
+    priv total: f64 = 0.0
+}
+
+priv fn TextPath.prepare(mut track: TextPath,path: str,trace: bool=false) fails { lua.Error } {
+    let owner=if trace { "math.bezier" } else { "text.bezier" }
+    if path.is_empty() { fail invalid("Falta la trayectoria de ${owner}.") }
+    if track.path==path { return }
+    let points=coords(path)?
+    let spans:Vec<Span>=[]
+    let total=0.0
+    let i:u64=1
+    let cubic=false
+    while i<points.len() {
+        let a=points[i-1]
+        let b=points[i]
+        if !b.cmd.is_empty() { cubic=b.cmd=="b" }
+        if b.cmd=="m" || b.cmd=="n" { i+=1; continue }
+        let segment=if cubic {
+            if i+2>=points.len() { fail invalid("Faltan puntos en la trayectoria de ${owner}.") }
+            let c=points[i+1]
+            let d=points[i+2]
+            i+=2
+            Span { x:polynomial(a.x,b.x,c.x,d.x),y:polynomial(a.y,b.y,c.y,d.y),start:total,stop:total }
+        } else {
+            Span { x:CubicAxis { a:a.x,b:b.x-a.x,c:0.0,d:0.0 },y:CubicAxis { a:a.y,b:b.y-a.y,c:0.0,d:0.0 },
+                start:total,stop:total }
+        }
+        if trace {
+            if points.len()==2 || segment.x.b!=0.0 || segment.x.c!=0.0 || segment.x.d!=0.0 ||
+                segment.y.b!=0.0 || segment.y.c!=0.0 || segment.y.d!=0.0 {
+                spans.push(move segment)
+            }
+        } else {
+            let length=if cubic { segment.integral(1.0,16) } else { a.dist(b) }
+            if length>0.0 {
+                for k in 1u64..9 {
+                    let t=k.to_f64()/8.0
+                    segment.distances[k]=if cubic { segment.integral(t,32) } else { t*length }
+                }
+                total+=length
+                segment.stop=total
+                spans.push(move segment)
+            }
+        }
+        i+=1
+    }
+    if spans.is_empty() { fail invalid("La trayectoria de ${owner} necesita al menos dos puntos distintos.") }
+    track.path=path.clone()
+    track.total=total
+    track.spans=move spans
+}
+
+pub fn TextPath.place(mut track: TextPath,a: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+    track.prepare(string_arg(a,1))?
+    if a.len()==2 { return [.Num(track.total)] }
+    let room=track.total-arg(a,3)
+    let mode=arg(a,4,1.0)
+    let offset=arg(a,7)
+    let shift=if mode==2.0 { offset } else if mode==3.0 { room-offset }
+        else if mode==4.0 { room*arg(a,5) } else if mode==5.0 { room*arg(a,6) }
+        else if mode>5.0 { room*(1.0-arg(a,6)) } else { room*0.5+offset }
+    let position=arg(a,2)+shift
+    if position<0.0 || position>track.total { return [.Num(arg(a,8)),.Num(arg(a,9)),.Num(0.0)] }
+    let i:u64=0
+    let last=track.spans.len()-1
+    while i<last {
+        let mid=(last+i)/2
+        if position>track.spans[mid].stop { i=mid+1 } else { last=mid }
+    }
+    let (x,y,angle)=track.spans[i].value(position)
+    [.Num(x),.Num(y),.Num(angle)]
+}
+
+
+pub fn circle_geometry(path: str) -> Vec<lua.Value> fails { lua.Error } {
+    let points=coords(path)?
+    if points.len()<3 { fail invalid("math.circle necesita tres puntos en el dibujo o recorte.") }
+    let a=points[0]
+    let ux=points[1].x-a.x
+    let uy=points[1].y-a.y
+    let vx=points[2].x-a.x
+    let vy=points[2].y-a.y
+    let u=ux*ux+uy*uy
+    let v=vx*vx+vy*vy
+    let det=2.0*(ux*vy-uy*vx)
+    if det.abs()<=0.000000000001*u.max(v) {
+        fail invalid("Los tres puntos de math.circle deben ser distintos y no estar alineados.")
+    }
+    let x=(vy*u-uy*v)/det
+    let y=(ux*v-vx*u)/det
+    let radius=std.f64.sqrt(x*x+y*y)
+    if !radius.is_finite() || radius>2147483647.0 { fail invalid("El radio de math.circle está fuera de rango.") }
+    [.Num(((a.x+x)*1000.0).round()/1000.0),.Num(((a.y+y)*1000.0).round()/1000.0),
+        .Num((radius*1000.0).round()/1000.0),.Num(a.x),.Num(a.y)]
+}
+
+
+priv fn Span.chord(s: Span,t: f64,dt: f64) -> f64 {
+    let dx=s.x.at_time(t+dt)-s.x.at_time(t)
+    let dy=s.y.at_time(t+dt)-s.y.at_time(t)
+    (1000.0*std.f64.sqrt(dx*dx+dy*dy)).round()/1000.0
+}
+
+pub fn trace_path(path: str,spacing: f64) -> lua.Value fails { lua.Error } {
+    if spacing<=0.0 || !spacing.is_finite() { fail invalid("El intervalo de math.bezier debe ser positivo.") }
+    let track=TextPath {}
+    track.prepare(path,true)?
+    let points:Vec<lua.Entry>=[]
+    for span in track.spans {
+        if track.spans.len()==1 && span.x.c==0.0 && span.x.d==0.0 && span.y.c==0.0 && span.y.d==0.0 {
+            let intervals=(std.f64.sqrt(span.x.b*span.x.b+span.y.b*span.y.b)/spacing).ceil()
+            if intervals>99999.0 { fail invalid("La trayectoria supera 100 000 posiciones.") }
+            for k in 0u64..intervals.to_u64()+1 {
+                let t=k.to_f64()/intervals.max(1.0)
+                push_val(mut points,.Num(span.x.at_time(t)))
+                push_val(mut points,.Num(span.y.at_time(t)))
+            }
+            break
+        }
+        let t=0.0
+        if points.is_empty() {
+            let chord=span.chord(0.0,0.12)
+            if chord>0.0 && chord>0.1*spacing { t=0.1*spacing/chord }
+        }
+        while t<1.0 {
+            if points.len()>=200000 { fail invalid("La trayectoria supera 100 000 posiciones.") }
+            push_val(mut points,.Num(span.x.at_time(t)))
+            push_val(mut points,.Num(span.y.at_time(t)))
+            let distance=span.chord(t,0.1)
+            if distance<=0.0 { break }
+            t+=0.1*spacing/distance
+        }
+    }
+    .Table(move points)
+}

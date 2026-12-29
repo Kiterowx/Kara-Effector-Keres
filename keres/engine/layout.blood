@@ -1,0 +1,593 @@
+namespace kite
+
+pub struct Unit {
+    pub text: str = ""
+    pub tags: str = ""
+    pub ruby: str = ""
+    pub kind: str = "k"
+    pub start: f64 = 0.0
+    pub stop: f64 = 0.0
+    pub left: f64 = 0.0
+    pub top: f64 = 0.0
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+    pub syl: u64 = 0
+    pub word: u64 = 0
+    pub row: u64 = 0
+    pub i: u64 = 1
+    pub n: u64 = 1
+    pub si: u64 = 0
+    pub sn: u64 = 0
+    pub wi: u64 = 0
+    pub wn: u64 = 0
+    pub pre: f64 = 0.0
+    pub post: f64 = 0.0
+    pub shaped_left: f64 = 0.0
+    pub shaped_width: f64 = 0.0
+    pub reading: u64 = 0
+}
+
+pub fn Unit.cx(u: Unit) -> f64 { u.left + u.width / 2.0 }
+pub fn Unit.cy(u: Unit) -> f64 { u.top + u.height / 2.0 }
+pub fn Unit.dur(u: Unit) -> f64 { u.stop - u.start }
+pub fn Unit.blank(u: Unit) -> bool {
+    let escaped=false
+    for c in u.text.chars() {
+        if escaped {
+            if c!='N' && c!='n' && c!='h' { return false }
+            escaped=false
+        } else if c=='\\' { escaped=true }
+        else if c>32 && c!=0xa0 && c!=0x1680 && (c<0x2000 || c>0x200a) &&
+            c!=0x2028 && c!=0x2029 && c!=0x202f && c!=0x205f && c!=0x3000 { return false }
+    }
+    !escaped
+}
+
+pub struct Layout {
+    pub full: Unit
+    pub syls: Vec<Unit>
+    pub words: Vec<Unit>
+    pub chars: Vec<Unit>
+    pub multi: Vec<Unit>
+    pub ruby: Vec<Unit>
+    pub align: u64
+    pub weight: u64
+    pub kerning: Map<str,f64> = []
+    pub advances: Map<str,f64> = []
+}
+
+pub fn Layout.units(d: Layout, t: str) -> view Vec<Unit> {
+    if t == "Char" || t.ends_with(" Char") || t.ends_with("[Char]") { return d.chars }
+    if t == "Word" || t.ends_with(" Word") || t.ends_with("[Word]") { return d.words }
+    if t == "Furi" { return d.ruby }
+    if t == "Syl Multi" { return d.multi }
+    d.syls
+}
+
+pub fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv struct Syllable {
+    pub reading: u64 = 0
+    pub breaks: u64 = 0
+    pub text: str = ""
+    pub ruby: str = ""
+    pub tags: str = ""
+    pub kind: str = "k"
+    pub start: f64 = 0.0
+    pub stop: f64 = 0.0
+}
+
+priv struct Timed {
+    pub parts: Vec<Syllable> = []
+    pub pos: Vec<f64> = []
+    pub align: u64
+    pub tags: str = ""
+    pub karaoke: bool = false
+    pub readings: bool = false
+}
+
+priv fn parse_k(tag: str) -> u64 {
+    if tag.starts_with("kf") || tag.starts_with("ko") || tag.starts_with("kt") { return 2 }
+    if tag.starts_with("k") || tag.starts_with("K") { return 1 }
+    0
+}
+
+priv fn overrides(mut t: Timed, block: str) fails { lua.Error } {
+    let tags = block.split("\\")
+    for k in 1u64..tags.len() {
+        let tag = tags[k].trim()
+        let prefix = parse_k(tag)
+        if prefix > 0 {
+            let arg = tag[prefix..tag.len()].trim()
+            let n: u64 = 0
+            while n < arg.len() && digit(arg.byte(n)) { n += 1 }
+            if n > 0 {
+                let time = std.num.parse_u64(arg[0..n]) ?? 214748365
+                if time > 214748364 { fail invalid("El tiempo de karaoke excede el rango de Aegisub.") }
+                let idx = t.parts.len() - 1
+                let start = t.parts[idx].stop
+                if !t.karaoke && t.parts[idx].text.is_empty() {
+                    t.parts[idx].stop = 0.0
+                } else {
+                    if !t.karaoke { t.parts[idx].stop = 0.0 }
+                    if tag.starts_with("kt") || !t.parts[idx].text.is_empty() || t.parts[idx].stop > t.parts[idx].start {
+                        t.parts.push(Syllable {})
+                    }
+                }
+                let last = t.parts.len() - 1
+                if tag.starts_with("kt") {
+                    t.parts[last].start = time.to_f64() * 10.0
+                    t.parts[last].stop = t.parts[last].start
+                } else {
+                    t.parts[last].kind = tag[0..prefix].clone()
+                    t.parts[last].start = if t.karaoke { start } else { 0.0 }
+                    t.parts[last].stop = t.parts[last].start + time.to_f64() * 10.0
+                }
+                t.karaoke = true
+                continue
+            }
+        }
+        if tag.starts_with("an") && tag.len() == 3 && tag.byte(2) >= '1' && tag.byte(2) <= '9' {
+            t.align = (tag.byte(2) - '0').to_u64()
+        } else if tag.starts_with("pos(") && tag.ends_with(")") {
+            let xy = tag[4..tag.len()-1].clone().split(",")
+            if xy.len() == 2 {
+                let x = std.num.parse_f64(xy[0].trim()) ?? std.f64.NAN
+                let y = std.num.parse_f64(xy[1].trim()) ?? std.f64.NAN
+                if x.is_finite() && y.is_finite() { t.pos = [x,y] }
+            }
+        } else if !tag.is_empty() && !tag.starts_with("move(") {
+            let last = t.parts.len() - 1
+            t.parts[last].tags.push("\\$tag")
+            t.tags.push("\\$tag")
+        }
+    }
+}
+
+priv fn split_karaoke(l: Line) -> Timed fails { lua.Error } {
+    let t = Timed { align: l.alignment }
+    t.parts.push(Syllable { stop: (l.stop-l.start).to_f64() })
+    let p: u64 = 0
+    while p < l.text.len() {
+        let a = l.text.find_from("{", p) ?? l.text.len()
+        let b = l.text.find_from("}", a) ?? l.text.len()
+        let last = t.parts.len() - 1
+        if b == l.text.len() {
+            t.parts[last].text.push(l.text[p..b])
+            break
+        }
+        t.parts[last].text.push(l.text[p..a])
+        overrides(mut t, l.text[a+1..b])?
+        p = b+1
+    }
+    if t.karaoke {
+        for part in mut t.parts {
+            part.text = part.text.replace("｜","|")
+            let sep = part.text.find("|") ?? part.text.len()
+            if sep < part.text.len() {
+                t.readings=true
+                let ruby=part.text[sep+1..part.text.len()]
+                part.reading=if ruby.starts_with("!") || ruby.starts_with("！") { 2u64 }
+                    else if ruby.starts_with("<") || ruby.starts_with("＜") { 3u64 } else { 1u64 }
+                let offset=if part.reading>1 { std.text.scalar_len(ruby.byte(0)) } else { 0u64 }
+                let end=ruby.len()
+                while end>=offset+2 && ruby.byte(end-2)=='\\' && (ruby.byte(end-1)=='N' || ruby.byte(end-1)=='n') {
+                    part.breaks+=1
+                    end-=2
+                }
+                part.ruby = ruby[offset..end].clone()
+                part.text = part.text[0..sep].clone()
+            }
+        }
+    }
+    t
+}
+
+priv fn left_edge(job: Job, line: Line, t: Timed, width: f64) -> f64 {
+    let col = (t.align-1) % 3
+    if t.pos.len() == 2 { return t.pos[0] - col.to_f64() * width / 2.0 }
+    if col == 0 { return line.margins[0] }
+    if col == 2 { return job.width-line.margins[1]-width }
+    (job.width+line.margins[0]-line.margins[1]-width)/2.0
+}
+
+priv fn top_edge(job: Job, line: Line, t: Timed, height: f64) -> f64 {
+    let row = (t.align-1)/3
+    if t.pos.len() == 2 { return t.pos[1] - (2-row).to_f64()*height/2.0 }
+    if row == 2 { return line.margins[2] }
+    if row == 0 { return job.height-line.margins[2]-height }
+    (job.height-height)/2.0
+}
+
+priv fn index_units(mut items: Vec<Unit>) {
+    let n = items.len()
+    for i in 0..n {
+        items[i].n = n
+        items[i].i = i+1
+    }
+}
+
+priv fn attach(mut u: Unit, c: Unit) {
+    if u.text.is_empty() {
+        u.left = c.left
+        u.top = c.top
+        u.row = c.row
+        u.word = c.word
+        u.syl = c.syl
+    }
+    u.text.push(c.text)
+    if c.row == u.row {
+        u.width = c.left+c.width-u.left
+    } else {
+        u.height = c.top+c.height-u.top
+    }
+}
+
+priv fn run_width(chars: Vec<Unit>,begin: u64,end: u64,kerning: Map<str,f64>) -> f64 {
+    let width = 0.0
+    for i in begin..end {
+        width+=chars[i].width
+        if i>begin {
+            let gap=chars[i].shaped_left-chars[i-1].shaped_left-chars[i-1].shaped_width
+            if gap>0.00001 { width+=gap }
+            width+=kerning.get_cloned("${chars[i-1].text}${chars[i].text}") ?? 0.0
+        }
+    }
+    width.max(0.0)
+}
+
+priv struct Reading {
+    pub row: u64
+    pub left: f64
+    pub right: f64
+    pub width: f64
+    pub shift: f64 = 0.0
+}
+
+priv fn place_readings(t: Timed,mut items: Vec<Reading>,mut rows: Vec<f64>,reserve: bool) {
+    let i:u64=0
+    let shift:f64=0.0
+    let limit:f64=0.0
+    while i<items.len() {
+        let row=items[i].row
+        if i==0 || row!=items[i-1].row { shift=0.0; limit=0.0 }
+        if t.parts[i].ruby.is_empty() {
+            items[i].shift=shift
+            i+=1
+            continue
+        }
+        let end=i+1
+        let width=items[i].width
+        while end<items.len() && items[end].row==row && t.parts[end].reading==1 && !t.parts[end].ruby.is_empty() {
+            width+=items[end].width
+            end+=1
+        }
+        let left=items[i].left+shift
+        let gap=items[end-1].right-items[i].left-width
+        let centered=gap>=0.0 || t.parts[i].reading==3
+        let x=left+if centered { gap*0.5 } else { 0.0 }
+        if x<limit && (i>0 && items[i-1].row==row || limit>0.0) {
+            if reserve {
+                shift+=limit-x
+                rows[row]+=limit-x
+            }
+            x=limit
+        }
+        for k in i..end {
+            items[k].shift=shift
+            items[k].left=x
+            x+=items[k].width
+        }
+        limit=x
+        i=end
+    }
+}
+
+pub fn layout(job: Job, l: Line) -> Layout fails { lua.Error } {
+    let t = split_karaoke(l)?
+    let kerning: Map<str,f64> = []
+    for entry in l.kerning { kerning.insert(entry.pair.clone(),entry.delta) }
+    let advances: Map<str,f64> = []
+    let rows: Vec<f64> = [0.0]
+    let chars: Vec<Unit> = []
+    let readings: Vec<Reading> = []
+    let widths: Vec<f64> = []
+    let raw = ""
+    let at: u64 = 0
+    let copies: u64 = 0
+    for si in 0..t.parts.len() {
+        let part = t.parts[si]
+        let begin=chars.len()
+        let text = part.text.replace("\\N", "\n").replace("\\n", "\n").replace("\\h", " ")
+        let p: u64 = 0
+        while p < text.len() {
+            let end = std.text.next_grapheme(text,p)
+            let glyph = text[p..end].clone()
+            p = end
+            let w = 0.0
+            let glyph_width = 0.0
+            for c in glyph.chars() {
+                let scaled = l.advances.get_cloned(at) ?? (l.size*0.5)
+                let width = l.glyphs.get_cloned(at) ?? scaled
+                advances.insert(std.text.from_scalar(c),width)
+                glyph_width += width
+                w += scaled
+                at += 1
+            }
+            let row = rows.len()-1
+            if glyph == "\n" || glyph == "\r\n" {
+                raw.push("\\N")
+                rows.push(0.0)
+                continue
+            }
+            if t.karaoke && (glyph == "#" || glyph == "＃") && text == glyph { continue }
+            raw.push(glyph)
+            copies += part.tags.len()
+            if chars.len() >= 16384 || copies > 4194304 {
+                fail invalid("La línea supera 16 384 caracteres o 4 MiB de etiquetas expandidas.")
+            }
+            chars.push(Unit {
+                text: move glyph, tags: part.tags.clone(), kind: part.kind.clone(), syl: si, row: row,
+                start: part.start, stop: part.stop, height: l.height, left: rows[row], width: w,
+            })
+            if !l.glyphs.is_empty() { widths.push(glyph_width) }
+            rows[row] += w
+        }
+        if t.readings {
+            let width:f64=0.0
+            if part.reading>0 {
+                at+=if part.reading>1 { 2 } else { 1 }
+                for _c in part.ruby.replace("\\N","\n").replace("\\n","\n").replace("\\h"," ").chars() {
+                    width+=if l.ruby is .Some(m) { m.advances.get_cloned(at) ?? 0.0 }
+                        else { (l.advances.get_cloned(at) ?? (l.size*0.5))*0.5 }
+                    at+=1
+                }
+            }
+            let row=if begin<chars.len() { chars[begin].row } else { rows.len()-1 }
+            let left=if begin<chars.len() { chars[begin].left } else { rows[row] }
+            readings.push(Reading { row:row,left:left,right:rows[row],width:width })
+            for _ in 0..part.breaks {
+                raw.push("\\N")
+                rows.push(0.0)
+                at+=1
+            }
+        }
+    }
+    if t.readings {
+        place_readings(t,mut readings,mut rows,l.ruby.is_some())
+        for ch in mut chars {
+            let item=readings[ch.syl]
+            if item.row==ch.row { ch.left+=item.shift }
+        }
+    }
+    let ratio = if !t.karaoke && rows.len() == 1 && rows[0] > 0.0 && l.width > 0.0 && !l.text.contains("|") && !l.text.contains("#") {
+        l.width/rows[0]
+    } else { 1.0 }
+    let width: f64 = 0.0
+    for row in rows { width = width.max(row*ratio) }
+    if rows.len()==1 && l.width>0.0 && !l.text.contains("|") && !l.text.contains("｜") &&
+        !l.text.contains("#") && !l.text.contains("＃") {
+        width = l.width
+        rows[0] = width/ratio
+    }
+    let height = l.height * rows.len().to_f64()
+    let top = top_edge(job,l,t,height)
+    let full = Unit {
+        text: move raw, tags: t.tags.clone(), stop: (l.stop-l.start).to_f64(),
+        left: left_edge(job,l,t,width), top: top, width: width, height: height,
+    }
+    let syls: Vec<Unit> = []
+    for part in t.parts {
+        syls.push(Unit {
+            start: part.start, stop: part.stop, kind: part.kind.clone(), tags: part.tags.clone(),
+            ruby: part.ruby.clone(), top: top, left: full.left, height: l.height,
+        })
+    }
+    let words: Vec<Unit> = []
+    let new_word = true
+    let spaces = ""
+    let last_row: u64 = 0
+    for ch in mut chars {
+        ch.top = top + l.height*ch.row.to_f64()
+        ch.left = left_edge(job,l,t,rows[ch.row]*ratio) + ch.left*ratio
+        ch.width *= ratio
+        if ch.blank() {
+            new_word = true
+            if !words.is_empty() { ch.word = words.len()-1 }
+            if syls[ch.syl].text.is_empty() {
+                syls[ch.syl].pre += ch.width
+                syls[ch.syl].left = ch.left+ch.width
+                syls[ch.syl].top = ch.top
+                syls[ch.syl].row = ch.row
+                syls[ch.syl].word = ch.word
+            } else {
+                syls[ch.syl].post += ch.width
+                spaces.push(ch.text)
+            }
+        } else {
+            if new_word || last_row != ch.row {
+                words.push(Unit { start: ch.start, height: l.height, tags: ch.tags.clone() })
+                last_row = ch.row
+                new_word = false
+            }
+            ch.word = words.len()-1
+            if !syls[ch.syl].text.is_empty() {
+                if syls[ch.syl].row != ch.row { syls[ch.syl].text.push("\\N") }
+                else if !spaces.is_empty() { syls[ch.syl].text.push(spaces) }
+                syls[ch.syl].post = 0.0
+            }
+            spaces = ""
+            syls[ch.syl].sn += 1
+            words[ch.word].wn += 1
+            ch.si = syls[ch.syl].sn
+            ch.wi = words[ch.word].wn
+            attach(mut words[ch.word], ch)
+            words[ch.word].stop = ch.stop
+            attach(mut syls[ch.syl], ch)
+        }
+    }
+    let origin = full.left
+    for k in 0..chars.len() {
+        if k==0 || chars[k].row != chars[k-1].row { origin = chars[k].left }
+        else if t.readings {
+            let gap=chars[k].left-chars[k-1].shaped_left-chars[k-1].shaped_width
+            if gap>0.00001 { origin+=gap }
+        }
+        chars[k].shaped_width = chars[k].width
+        chars[k].shaped_left = chars[k].left
+        if !widths.is_empty() {
+            chars[k].left = origin
+            chars[k].width = widths[k]
+            origin += widths[k]
+        }
+    }
+    if kerning.len()>0 {
+        for i in 0..chars.len() {
+            if chars[i].wi!=1 { continue }
+            let wi = chars[i].word
+            words[wi].width = run_width(chars,i,i+words[wi].wn,kerning)
+        }
+    }
+    for ch in mut chars {
+        if ch.blank() { continue }
+        let sy = syls[ch.syl]
+        ch.sn = sy.sn
+        ch.wn = words[ch.word].wn
+    }
+    let multi: Vec<Unit> = []
+    let grouping: Vec<u64> = []
+    let ruby: Vec<Unit> = []
+    for i in 0..syls.len() {
+        if syls[i].text.is_empty() && !multi.is_empty() && (t.parts[i].text == "#" || t.parts[i].text == "＃") {
+            let prev = multi.len()-1
+            let continued = multi[prev]
+            copies += continued.text.len()
+            if copies > 4194304 { fail invalid("Demasiadas repeticiones de la misma sílaba.") }
+            syls[i].text = continued.text.clone()
+            syls[i].width = continued.width
+            syls[i].left = continued.left
+            syls[i].top = continued.top
+            multi[prev].stop = syls[i].stop
+        } else {
+            let original=t.parts[i].text
+            if i>0 && original.is_empty() {
+                let prev = syls[i-1]
+                let (x,y,row,word) = (prev.left+prev.width+prev.post,prev.top,prev.row,prev.word)
+                syls[i].left=x
+                syls[i].top=y
+                syls[i].row=row
+                syls[i].word=word
+            }
+            syls[i].text=original.replace("\\n","\\N").replace("\\h"," ")
+            multi.push(syls[i].clone())
+        }
+        grouping.push(multi.len()-1)
+        if !syls[i].ruby.is_empty() {
+            let r = syls[i].clone()
+            let item=readings[i]
+            r.reading=t.parts[i].reading
+            r.text=r.ruby.clone()
+            r.pre=0.0
+            r.post=0.0
+            r.width=item.width
+            r.left=left_edge(job,l,t,rows[item.row])+item.left
+            r.height=if l.ruby is .Some(m) { m.height } else { l.height*0.5 }
+            r.top=syls[i].cy()-l.height+(l.descent-r.height)*0.5
+            ruby.push(move r)
+        }
+    }
+    for ch in mut chars {
+        let k = grouping[ch.syl]
+        if ch.sn>0 && !ch.blank() {
+            let step = multi[k].dur()/ch.sn.to_f64()
+            ch.start = multi[k].start+(ch.si-1).to_f64()*step
+            ch.stop = multi[k].start+ch.si.to_f64()*step
+            if ch.wi == 1 { words[ch.word].start = ch.start }
+            if ch.wi == ch.wn { words[ch.word].stop = ch.stop }
+        }
+        ch.syl=k
+    }
+    for w in mut words { w.syl=grouping[w.syl] }
+    for r in mut ruby { r.syl=grouping[r.syl] }
+    let begin: u64 = 0
+    while begin < multi.len() {
+        let end = begin+1
+        while end < multi.len() && multi[end].word == multi[begin].word { end += 1 }
+        for i in begin..end {
+            multi[i].syl = i
+            multi[i].wi = i-begin+1
+            multi[i].wn = end-begin
+        }
+        begin = end
+    }
+    for i in 0..syls.len() { syls[i].syl=grouping[i] }
+    index_units(mut syls)
+    index_units(mut chars)
+    index_units(mut words)
+    index_units(mut multi)
+    index_units(mut ruby)
+    let weight = (chars.len()+words.len()+syls.len()+multi.len()+ruby.len())*320 + 2*copies + 6*l.text.len()
+    Layout { advances: move advances, kerning: move kerning, weight: weight, full: move full, syls: move multi, chars: move chars, words: move words, multi: move syls, ruby: move ruby, align: t.align }
+}
+
+priv fn group_size(s: str) -> u64 fails { lua.Error } {
+    let n = std.num.parse_u64(s.trim()) ?? 0
+    if n < 1 || n > 65536 { fail invalid("Usa un tamaño de grupo entre 1 y 65 536 en chars.") }
+    n
+}
+
+pub fn Effect.groups(mut f: Effect) fails { lua.Error } {
+    if !f.align.contains("chars") { return }
+    let parts = arguments(f.align)
+    if parts.len()<2 || !parts[1].starts_with("chars") { return }
+    let key = parts[1][5..parts[1].len()].trim()
+    if !key.is_empty() && letter(key.byte(0)) { return }
+    if f.template!="Translation Char" { fail invalid("La opción chars requiere la plantilla Translation Char.") }
+    if parts.len()!=2 { fail invalid("Indica la alineación y un solo grupo chars.") }
+    if !key.starts_with("=") { fail invalid("Se esperaba chars = número o chars = {mínimo, máximo}.") }
+    let size = key[1..key.len()].trim()
+    let low: u64 = 1
+    let high: u64 = 1
+    if size.starts_with("{") && size.ends_with("}") {
+        let range = size[1..size.len()-1].clone()
+        let args = range.split(",")
+        if args.len() != 2 { fail invalid("Indica los dos límites de chars.") }
+        let a = group_size(args[0])?
+        let b = group_size(args[1])?
+        low = if a < b { a } else { b }
+        high = if a > b { a } else { b }
+    } else {
+        low = group_size(size)?
+        high = low
+    }
+    f.group_min=low
+    f.group_max=high
+    f.align=parts[0].clone()
+}
+
+pub fn grouped_chars(d: Layout, low: u64, high: u64, seed: f64) -> Vec<Unit> {
+    let result: Vec<Unit> = []
+    let i: u64 = 0
+    while i < d.chars.len() {
+        let count = low + (jitter(seed+i.to_f64())*(high-low+1).to_f64()).floor().to_u64()
+        let first = i
+        let row = d.chars[i].row
+        while i < d.chars.len() && i-first < count && d.chars[i].row == row { i += 1 }
+        let last = i
+        while first < last && d.chars[first].blank() { first += 1 }
+        while first < last && d.chars[last-1].blank() { last -= 1 }
+        if first == last { continue }
+        let unit = d.chars[first].clone()
+        for k in first+1..last { attach(mut unit,d.chars[k]) }
+        unit.left = unit.shaped_left
+        unit.width = if d.kerning.len()>0 { run_width(d.chars,first,last,d.kerning) }
+            else { d.chars[last-1].shaped_left+d.chars[last-1].shaped_width-unit.left }
+        result.push(move unit)
+    }
+    index_units(mut result)
+    for unit in mut result {
+        unit.start = d.full.dur()*(unit.i-1).to_f64()/unit.n.to_f64()
+        unit.stop = d.full.dur()*unit.i.to_f64()/unit.n.to_f64()
+    }
+    result
+}

@@ -1,0 +1,99 @@
+namespace kite
+
+@derive(Copy)
+priv struct Contour {
+    priv start: u64
+    priv size: u64 = 0
+    priv curved: bool = false
+}
+
+priv fn contours(path: Vec<Point>) -> Vec<Contour> fails { lua.Error } {
+    let result: Vec<Contour> = []
+    let i: u64 = 0
+    let cubic = false
+    while i<path.len() {
+        let p = path[i]
+        if p.cmd=="m" || p.cmd=="n" {
+            result.push(Contour { start:i })
+            cubic=false
+            i+=1
+            continue
+        }
+        if result.is_empty() { fail invalid("El dibujo debe comenzar con un punto de origen m.") }
+        if !p.cmd.is_empty() { cubic=p.cmd=="b" }
+        let k=result.len()-1
+        result[k].size+=1
+        if cubic {
+            if i+2>=path.len() || !path[i+1].cmd.is_empty() || !path[i+2].cmd.is_empty() {
+                fail invalid("Cada curva de Bézier necesita tres pares de coordenadas.")
+            }
+            result[k].curved=true
+            i+=3
+        } else { i+=1 }
+    }
+    if result.is_empty() { fail invalid("Para transformar una figura se necesitan dos dibujos con puntos.") }
+    result
+}
+
+priv fn contour_index(i: u64,n: u64,total: u64) -> u64 {
+    let repeat=total/n
+    let extra=total%n
+    let end=(repeat+1)*extra
+    if i<end { i/(repeat+1) } else { extra+(i-end)/repeat }
+}
+
+priv fn pad_contour(mut dest: Vec<Point>,path: Vec<Point>,c: Contour,target: u64,curves: bool) fails { lua.Error } {
+    let count=if curves { 3u64 } else { 1u64 }
+    if dest.len()+1+target*count>131072 { fail invalid("Los contornos combinados superan 131 072 puntos.") }
+    let index=c.start
+    dest.push(Point { x:path[index].x,y:path[index].y,cmd:"m" })
+    let cubic=false
+    let current: u64 = 0
+    for i in 0..target {
+        let a = path[index]
+        if c.size==0 || contour_index(i,c.size,target)<current {
+            dest.push(Point { x:a.x,y:a.y,cmd:if curves { "b" } else { "l" } })
+            if curves {
+                dest.push(Point { x:a.x,y:a.y })
+                dest.push(Point { x:a.x,y:a.y })
+            }
+            continue
+        }
+        current+=1
+        index+=1
+        let b=path[index]
+        if !b.cmd.is_empty() { cubic=b.cmd=="b" }
+        if cubic {
+            dest.push(Point { x:b.x,y:b.y,cmd:"b" })
+            dest.push(path[index+1].clone())
+            dest.push(path[index+2].clone())
+            index+=2
+        } else if curves {
+            dest.push(Point { x:(2.0*a.x+b.x)/3.0,y:(2.0*a.y+b.y)/3.0,cmd:"b" })
+            dest.push(Point { x:(a.x+2.0*b.x)/3.0,y:(a.y+2.0*b.y)/3.0 })
+            dest.push(Point { x:b.x,y:b.y })
+        } else { dest.push(Point { x:b.x,y:b.y,cmd:"l" }) }
+    }
+}
+
+pub fn align_paths(p: Vec<Point>,q: Vec<Point>,cubic: bool=false) -> (Vec<Point>,Vec<Point>) fails { lua.Error } {
+    let a = contours(p)?
+    let b = contours(q)?
+    let n = if a.len()>b.len() { a.len() } else { b.len() }
+    let left: Vec<Point> = []
+    let right: Vec<Point> = []
+    for i in 0..n {
+        let x = a[contour_index(i,a.len(),n)]
+        let y = b[contour_index(i,b.len(),n)]
+        let segments = if x.size>y.size { x.size } else { y.size }
+        let curves = cubic || x.curved || y.curved
+        pad_contour(mut left,p,x,segments,curves)?
+        pad_contour(mut right,q,y,segments,curves)?
+    }
+    (move left,move right)
+}
+
+pub fn insert_points(a: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+    let (left,right)=align_paths(coords(string_arg(a,1))?,coords(string_arg(a,2))?,true)?
+    [lua.Value.from_str(draw(left)),lua.Value.from_str(draw(right))]
+}

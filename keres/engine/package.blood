@@ -1,0 +1,6 @@
+Package {
+    name: "kite"
+    version: "0.2.0"
+    entry: "kite.main"
+    deps: [Dep { name: "lua", source: .Blood }]
+}

@@ -1,0 +1,352 @@
+namespace kite
+
+pub fn transform(t1: f64,t2: f64,accel: f64,body: str) -> str {
+    let speed = if accel == 1.0 { "" } else { "${number(accel)}," }
+    "\\t(${number(t1)},${number(t2)},$speed$body)"
+}
+
+@derive(Copy)
+priv struct Keyframe {
+    pub x: f64
+    pub y: f64
+    pub start: f64 = 0.0
+    pub stop: f64 = 0.0
+    pub accel: f64 = 1.0
+}
+
+pub fn time_edges(args: [lua.Value]) -> lua.Value fails { lua.Error } {
+    if args.len()!=4 { fail invalid("Faltan los tiempos de time_edges.") }
+    let delay=expect_number(args[1],"La duración de time_edges")?
+    if delay<=0.0 { fail invalid("La duración de time_edges debe ser mayor que 0. Recibido ${number(delay)} ms.") }
+    let duration=expect_number(args[3],"La duración del evento")?.max(0.0)
+    let span=delay.min(duration/2.0)
+    let stops: Vec<f64>=[0.0]
+    if args[2] is .Table(_) {
+        let phases=number_list(args[2],"Las fracciones de time_edges",4094)?
+        for i in 0..phases.len() {
+            if phases[i]<=stops[i] || phases[i]>=1.0 {
+                fail invalid("Usa fracciones crecientes entre 0 y 1 en time_edges. Revisa la posición ${i+1}.")
+            }
+            stops.push(phases[i])
+        }
+    } else if !(args[2] is .Nil) {
+        let n=expect_number(args[2],"Los pasos de time_edges")?
+        if n<1.0 || n>4095.0 || n!=n.floor() { fail invalid("Usa de 1 a 4095 pasos enteros en time_edges.") }
+        for i in 1u64..n.to_u64() { stops.push(i.to_f64()/n) }
+    }
+    stops.push(1.0)
+    let times: Vec<lua.Entry>=[]
+    let n=stops.len()-1
+    for i in 0..n {
+        push_val(mut times,.Num(span*stops[i]))
+        push_val(mut times,.Num(span*stops[i+1]))
+    }
+    for i in 0..n {
+        push_val(mut times,.Num(duration-span*stops[n-i]))
+        push_val(mut times,.Num(duration-span*stops[n-i-1]))
+    }
+    .Table(move times)
+}
+
+priv fn timeline(times: Vec<f64>,idx: u64,duration: f64,fallback: f64) -> f64 {
+    if idx>=times.len() { return fallback }
+    let t=times[idx]
+    if t<0.0 || t==0.0 && idx>0 { duration+t } else { t }
+}
+
+
+pub fn ordered_stop(start: f64,stop: f64) -> f64 {
+    if stop<start && start-stop<0.000001 { start } else { stop }
+}
+
+pub fn peak_time(rise: f64,span: f64) -> f64 {
+    if rise<span { rise } else { span.max(0.0)/2.0 }
+}
+
+priv fn jump_frames(a: [lua.Value],x: f64,y: f64) -> Vec<Keyframe> fails { lua.Error } {
+    let dx = expect_number(a[16],"El desplazamiento X de shape.jump")?
+    let dy = expect_number(a[17],"El desplazamiento Y de shape.jump")?
+    numeric_option(a,18,"La duración de subida de shape.jump")?
+    numeric_option(a,19,"El inicio de shape.jump")?
+    numeric_option(a,20,"El fin de shape.jump")?
+    let start = arg(a,19)
+    let stop = ordered_stop(start,arg(a,20,arg(a,5)))
+    let span = stop-start
+    if span<0.0 { fail invalid("El fin de shape.jump (${number(stop)} ms) debe ser igual o posterior al inicio (${number(start)} ms).") }
+    let origin = Keyframe { x:x,y:y }
+    if span==0.0 { return [origin] }
+    let rise = arg(a,18,span/2.0)
+    if rise<=0.0 { fail invalid("La duración de subida de shape.jump debe ser mayor que 0. Recibido ${number(rise)} ms.") }
+    let peak = start+peak_time(rise,span)
+    [origin,Keyframe { x:x+dx,y:y+dy,start:start,stop:peak },Keyframe { x:x,y:y,start:peak,stop:stop }]
+}
+
+priv fn linear(a: [lua.Value],ox: f64,oy: f64) -> Vec<Keyframe> fails { lua.Error } {
+    let data=a[16]
+    let dx=ox
+    let dy=oy
+    let points = if at(data,1) is .Some(inner) && inner is .Table(_) {
+        if vec_len(data)!=1 { fail invalid("Agrupa todas las coordenadas relativas de shape.lmove en una sola lista.") }
+        dx+=arg(a,7)
+        dy+=arg(a,8)
+        number_list(inner,"La posición relativa de shape.lmove",16384)?
+    } else { number_list(data,"La posición de shape.lmove",16384)? }
+
+    let n = points.len()/2
+    if n==0 || points.len()%2!=0 { fail invalid("Se esperaban pares de coordenadas en shape.lmove. Se recibieron ${points.len()} valores.") }
+    let times: Vec<f64>=[]
+    if !(a[17] is .Nil) {
+        times=number_list(a[17],"Los tiempos de shape.lmove",16384)?
+        if times.len()!=2*(n-1) {
+            fail invalid("Para $n puntos, shape.lmove requiere ${n-1} pares de inicio y fin (${2*(n-1)} tiempos). Se recibieron ${times.len()}.")
+        }
+    }
+
+    numeric_option(a,18,"El intervalo de shape.lmove",2)?
+    numeric_option(a,19,"La aceleración de shape.lmove")?
+    let time1 = num_at(a[18],1)
+    let time2 = ordered_stop(time1,num_at(a[18],2,arg(a,18,arg(a,5))))
+    if time1>time2 { fail invalid("El intervalo de shape.lmove termina antes de empezar. Inicio ${number(time1)} ms, fin ${number(time2)} ms.") }
+    let accel = arg(a,19,1.0)
+    if accel<0.0 { fail invalid("La aceleración de shape.lmove no puede ser negativa.") }
+    let list: Vec<Keyframe> = []
+    let d: Vec<f64> = []
+    let prev = Point { x: 0.0, y: 0.0 }
+    let length = 0.0
+    for k in 0..n {
+        let p = Point { x: points[2*k], y: points[2*k+1] }
+        if k > 0 { length += p.dist(prev) }
+        d.push(length)
+        list.push(Keyframe { x: p.x+dx, y: p.y+dy, accel: accel })
+        prev = move p
+    }
+    for k in 1..n {
+        let step = if length == 0.0 { (time2-time1)/(n-1).to_f64() } else { (time2-time1)/length }
+        let left = if length == 0.0 { (k-1).to_f64() } else { d[k-1] }
+        let right = if length == 0.0 { k.to_f64() } else { d[k] }
+        list[k].start = timeline(times,2*k-2,arg(a,5),time1+step*left)
+        list[k].stop = ordered_stop(list[k].start,timeline(times,2*k-1,arg(a,5),time1+step*right))
+        if list[k].stop<list[k].start {
+            fail invalid("El tramo $k de shape.lmove termina antes de empezar. Inicio ${number(list[k].start)} ms, fin ${number(list[k].stop)} ms.")
+        }
+    }
+    list
+}
+
+pub fn jitter(seed: f64) -> f64 {
+    let r = std.f64.sin(seed*12.9898+78.233)*43758.5453
+    r-r.floor()
+}
+
+pub fn fixed_random(scope: lua.Value,low: f64,high: f64,counter: f64,extra: f64,scale: f64=1.0) -> f64 {
+    let id = num_at(scope,3)+3.0*counter-num_at(scope,4)
+    let k = (num_at(scope,1)+id*id-counter*num_at(scope,2)/16.0+7.0*extra).abs().round()
+    let a = (low+0.5).floor()*scale
+    let b = (high+0.5).floor()*scale
+    let span = (a-b).abs()+1.0
+    (a.min(b)+k-(k/span).floor()*span)/scale
+}
+
+pub fn stepped(low: f64,high: f64,step: f64,seed: f64) -> f64 {
+    let size = ((high-low).abs()/step).round()+1.0
+    (low.min(high)+(size*jitter(seed)).floor()*step).min(low.max(high))
+}
+
+priv fn shake(v: lua.Value,seed: f64,part: f64,scope: lua.Value,counter: f64,extra: f64) -> f64 {
+    if at(v,1) is .Some(inner) && vec_len(inner) > 0 {
+        let start = num_at(inner,1)
+        return start+(num_at(inner,2)-start)*part
+    }
+    if part == 1.0 { return 0.0 }
+    let low = num_at(v,1,-numeric(v))
+    let high = num_at(v,2,numeric(v))
+    if scope is .Table(_) { return fixed_random(scope,low,high,counter,extra) }
+    stepped(low,high,0.05,seed)
+}
+
+priv fn shake_frames(a: [lua.Value],ox: f64,oy: f64) -> Vec<Keyframe> fails { lua.Error } {
+    let list: Vec<Keyframe> = []
+    list.push(Keyframe { x: ox, y: oy })
+    let name = "shape.${string_arg(a,0)}"
+    let periodic = name=="shape.omove"
+    let curve = string_arg(a,16).trim()
+    let path = if curve.starts_with("m ") || curve.starts_with("n ") { coords(curve)? } else { [] }
+    if path.is_empty() && periodic {
+        let points=number_list(a[16],"La trayectoria de shape.omove",16384)?
+        if points.is_empty() || points.len()%2!=0 {
+            fail invalid("Indica pares de coordenadas en shape.omove. Se recibieron ${points.len()} valores.")
+        }
+        for i in 0..points.len()/2 { path.push(Point { x:points[2*i],y:points[2*i+1] }) }
+    } else if path.is_empty() {
+        for i in 16u64..18 {
+            let axis = if i==16 { "X" } else { "Y" }
+            let label = "El desplazamiento $axis de $name"
+            if at(a[i],1) is .Some(nested) && nested is .Table(_) {
+                if vec_len(a[i])!=1 || vec_len(nested)!=2 { fail invalid("$label requiere un intervalo con dos números.") }
+                let _ = number_list(nested,label,2)?
+            } else if a[i] is .Table(_) {
+                if vec_len(a[i])!=2 { fail invalid("$label requiere dos límites.") }
+                let _ = number_list(a[i],label,2)?
+            } else { let _ = expect_number(a[i],label)? }
+        }
+    }
+    let times = number_list(a[18],"Los tiempos de $name",2048)?
+    if times.is_empty() || times.len()%2!=0 { fail invalid("Cada intervalo de $name requiere un inicio y un fin.") }
+    let pairs = times.len()/2
+    numeric_option(a,19,"La aceleración de $name",pairs)?
+    numeric_option(a,20,"El intervalo de $name",1)?
+    numeric_option(a,24,"El contador de $name")?
+    let step = (num_at(a[20],1,arg(a,6)*3.6+arg(a,20))*100.0+0.5).floor()/100.0
+    if step<=0.0 { fail invalid("El intervalo de $name debe ser positivo. Recibido ${number(step)} ms.") }
+    let seed = arg(a,15)*100000.0
+    let scope: lua.Value = if a.len()>23 { a[23].clone() } else { .Nil }
+    for k in 0..pairs {
+        let start = times[2*k]
+        let stop = ordered_stop(start,times[2*k+1])
+        if stop<start {
+            fail invalid("El tramo ${k+1} de $name termina antes de empezar. Inicio ${number(start)} ms, fin ${number(stop)} ms.")
+        }
+        let accel = num_at(a[19],k+1,arg(a,19,1.0))
+        if accel<0.0 { fail invalid("La aceleración de $name no puede ser negativa. Recibido ${number(accel)}.") }
+        let extra = if k==0 { arg(a,24) } else { (k+1).to_f64() }
+
+        let n = bound((stop-start)/step,8192)?
+        if list.len()+n > 8192 { fail invalid("Demasiadas transformaciones de movimiento.") }
+        for j in 0..n {
+            let i = j.to_f64()+k.to_f64()*1000.0
+            let part = (j+1).to_f64()/n.to_f64()
+            let dx = 0.0
+            let dy = 0.0
+            if !path.is_empty() && j+1 < n {
+                let k = if periodic { j%path.len() } else { (j+1)%path.len() }
+                dx = path[k].x
+                dy = path[k].y
+
+            } else {
+                dx = shake(a[16],seed+i,part,scope,j.to_f64(),extra)
+                dy = shake(a[17],seed-i-0.5,part,scope,-3.141592653589793*j.to_f64(),extra)
+            }
+            let t = start+j.to_f64()*step
+            list.push(Keyframe { x: ox+dx, y: oy+dy, start: t, stop: (t+step).min(stop), accel: accel })
+        }
+    }
+    list
+}
+
+priv fn shape_frames(a: [lua.Value], ox: f64, oy: f64) -> Vec<Keyframe> fails { lua.Error } {
+    let path = flatten(coords(string_arg(a,16))?,arg(a,20,3.15),.Motion)?
+    if path.is_empty() || path.len()>8192 { fail invalid("La trayectoria requiere entre 1 y 8192 puntos.") }
+    let start = expect_number(a[17],"El inicio de shape.smove")?
+    let stop = ordered_stop(start,expect_number(a[18],"El fin de shape.smove")?)
+    if start>stop { fail invalid("El fin de shape.smove (${number(stop)} ms) es anterior al inicio (${number(start)} ms).") }
+    let relative = arg(a,19) != 0.0
+    for p in mut path {
+        p.x=(p.x*100.0).round()/100.0
+        p.y=(p.y*100.0).round()/100.0
+    }
+    let speed = (stop-start)/length(path).max(0.000001)
+    let first_x = if relative { 0.0 } else { path[0].x }
+    let first_y = if relative { 0.0 } else { path[0].y }
+    for p in mut path {
+        p.x=(p.x-first_x+0.5).floor()
+        p.y=(p.y-first_y+0.5).floor()
+    }
+    let t = start
+    let frames: Vec<Keyframe> = []
+    for i in 0..path.len() {
+        let p = path[i]
+        let last = t
+        if i>0 && p.cmd != "m" { t = (t+speed*p.dist(path[i-1])).min(stop) }
+        frames.push(Keyframe { x:p.x+ox, y:p.y+oy, start:last, stop:t })
+    }
+    frames
+}
+
+priv fn moving_box(a: [lua.Value],index: u64,origin: Keyframe) -> Box fails { lua.Error } {
+    let label="El recorte de shape.${string_arg(a,0)}"
+    let value=a[index]
+    let shape=Box { left:0.0,top:0.0,w:0.0,h:0.0 }
+    if value is .Table(_) && vec_len(value)==4 {
+        numeric_option(a,index,label,4)?
+        let x1=num_at(value,1)
+        let y1=num_at(value,2)
+        let x2=num_at(value,3)
+        let y2=num_at(value,4)
+        shape=Box { left:x1.min(x2),top:y1.min(y2),w:(x2-x1).abs(),h:(y2-y1).abs() }
+    } else {
+        let text=string_arg(a,index)
+        if !text.starts_with("\\clip(") || !text.ends_with(")") || arguments(text[6..text.len()-1]).len()!=4 {
+            fail invalid("$label necesita 4 coordenadas {x1, y1, x2, y2} o un rectángulo de tag.clip.")
+        }
+        shape=bounds(clip_points(text[6..text.len()-1])?)
+    }
+    shape.left-=origin.x
+    shape.top-=origin.y
+    shape
+}
+
+pub fn motion(a: [lua.Value]) -> str fails { lua.Error } {
+    if a.len() < 21 { fail invalid("Faltan parámetros de movimiento.") }
+    if arg(a,5)<0.0 { return "" }
+    let kind = string_arg(a,0)
+    let is_linear = kind == "lmove"
+    let x = if is_linear { 0.0 } else if kind=="jump" { arg(a,11) } else { arg(a,7) }
+    let y = if is_linear { 0.0 } else if kind=="jump" { arg(a,12) } else { arg(a,8) }
+    let ox = x-arg(a,1)*0.5
+    let oy = y+arg(a,2)*0.5-arg(a,3)
+    let frames = if kind=="jump" { jump_frames(a,ox,oy)? }
+        else if is_linear { linear(a,ox,oy)? } else if kind=="smove" {
+        shape_frames(a,ox,oy)?
+    } else { shake_frames(a,ox,oy)? }
+    if frames.is_empty() { fail invalid("El movimiento necesita al menos un punto.") }
+    let left: f64 = 0.0
+    let top = frames[0].y
+    for q in frames {
+        left = left.min(q.x)
+        top = top.min(q.y)
+    }
+    if top > 0.0 { top = if top <= arg(a,2) { -top } else { 0.0 } }
+    let dx = left-arg(a,11)
+    let dy = top-arg(a,12)
+    let x1 = number(dx+arg(a,7))
+    let y1 = number(dy+arg(a,8))
+    let out = "\\an7\\q2"
+    if arg(a,4) >= 2.0 {
+        out.push("\\move($x1,$y1,${number(dx+arg(a,9))},${number(dy+arg(a,10))}")
+        if arg(a,13) != 0.0 || arg(a,14) != arg(a,5) {
+            out.push(",${number(arg(a,13))},${number(arg(a,14))}")
+        }
+        out.push(")")
+    } else { out.push("\\pos($x1,$y1)") }
+    for i in 0..frames.len() {
+        let f = frames[i]
+        let tags = "\\fscx${number(f.x-left)}\\fscy${number(f.y-top)}"
+        if i == 0 { out.push(tags) }
+        else { out.push(transform(f.start,f.stop,f.accel,tags)) }
+    }
+    out.push("\\p1}m 0 0 m 100 100 {\\p0\\r")
+    if a.len() > 21 { out.push(string_arg(a,21)) }
+    let index=if kind=="jump" { 24u64 } else { 20u64 }
+    let bounds=if (is_linear || kind=="jump") && a.len()>index && !(a[index] is .Nil) {
+        moving_box(a,index,frames[0])?
+
+    } else if a.len()>22 && a[22] is .Table(_) {
+        let t=a[22]
+        let j=num_at(t,1)-1.0
+        let rows=num_at(t,2).max(1.0)
+        let cols=num_at(t,3).max(1.0)
+        let d=num_at(t,4)
+        let w=(arg(a,1)+2.0*d)/cols
+        let h=(arg(a,2)+2.0*d)/rows
+        let row=(j/cols).floor()
+        if num_at(t,5)==1.0 { out="" }
+        Box { left:(j-row*cols)*w,top:row*h-arg(a,2)+arg(a,3),w:w,h:h }
+    } else { return out }
+    for i in 0..frames.len() {
+        let f=frames[i]
+        let box=rectangle(f.x+bounds.left,f.y+bounds.top,bounds.w,bounds.h)
+        if i==0 { out.push(box) }
+        else { out.push(transform(f.start,f.stop,f.accel,box)) }
+    }
+    out
+}

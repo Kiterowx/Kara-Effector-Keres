@@ -1,0 +1,97 @@
+namespace kite
+
+pub fn clock_arg(values: Vec<str>,index: u64) -> f64 fails { lua.Error } {
+    if index>=values.len() { fail invalid("Faltan coordenadas o tiempos del recorte.") }
+    let v = std.num.parse_f64(values[index]) ?? std.f64.NAN
+    if !v.is_finite() || v.abs()>2147483647.0 {
+        fail invalid("El valor ${index+1} del recorte debe ser un número entre -2147483647 y 2147483647. Recibido «${excerpt(values[index],48)}».")
+    }
+    v
+}
+
+priv fn move_part(t: f64,start: f64,stop: f64) -> f64 {
+    if start>=stop { return if t<start { 0.0 } else { 1.0 } }
+    ((t-start)/(stop-start)).max(0.0).min(1.0)
+}
+
+priv fn clock_tags(s: str,when: f64,duration: f64) -> str fails { lua.Error } {
+    let out = ""
+    let pos: u64 = 0
+    while pos < s.len() {
+        let slash = s.find_from("\\",pos) ?? s.len()
+        out.push(s[pos..slash])
+        if slash == s.len() { break }
+        let rest = s[slash..s.len()]
+        if rest.starts_with("\\t(") {
+            let start = slash+3
+            let i = s.find_from("\\",start) ?? s.len()
+            let params = arguments(s[start..i])
+            let t1 = if params.len()>=2 { clock_arg(params,0)? } else { 0.0 }
+            let t2 = if params.len()>=2 { clock_arg(params,1)? } else { duration }
+            out.push("\\t(${number(t1-when)},${number(t2-when)},")
+            if params.len()==1 || params.len()==3 { out.push(params[params.len()-1]); out.push(",") }
+            pos=i
+        } else if rest.starts_with("\\fad(") || rest.starts_with("\\fade(") {
+            let short = rest.starts_with("\\fad(")
+            let start = slash+if short { 5u64 } else { 6u64 }
+            let i = s.find_from(")",start) ?? s.len()
+            let params = arguments(s[start..i])
+            if short {
+                let a = clock_arg(params,0)?
+                let b = clock_arg(params,1)?
+                out.push("\\fade(255,0,255,${number(-when)},${number(a-when)},${number(duration-b-when)},${number(duration-when)})")
+            } else if params.len()==7 {
+                out.push("\\fade(${params[0]},${params[1]},${params[2]}")
+                for j in 3u64..7 { out.push(",${number(clock_arg(params,j)?-when)}") }
+                out.push(")")
+            }
+            pos=i+1
+        } else {
+            out.push("\\")
+            pos=slash+1
+        }
+    }
+    out
+}
+
+pub fn Output.move_clip(mut out: Output,job: Job,fx: Effect,u: Unit,d: Layout,e: Event) fails { lua.Error } {
+    let s = e.tags
+    let start = s.find("\\clip(") ?? { fail invalid("movevc requiere un recorte vectorial.") }
+    let motion = s.find("\\movevc(") ?? s.len()
+    let end = s.find_from(")",start+6) ?? s.len()
+    if end+1 != motion { fail invalid("movevc debe ir a continuación del recorte.") }
+    let stop = s.find_from(")",motion+8) ?? { fail invalid("movevc incompleto.") }
+    let points = clip_points(s[start+6..end])?
+    if points.len()<3 { fail invalid("El recorte vectorial requiere al menos tres puntos.") }
+    let args = arguments(s[motion+8..stop])
+    let x = clock_arg(args,0)?
+    let y = clock_arg(args,1)?
+    let dx = clock_arg(args,2)?-x
+    let dy = clock_arg(args,3)?-y
+    let duration = e.stop-e.start
+    let t1 = if args.len()<5 { 0.0 } else { clock_arg(args,4)? }
+    let t2 = if args.len()<6 { duration } else { clock_arg(args,5)? }
+    let frame = job.frame.max(10.0)
+    let n = bound((duration/frame).max(1.0),16384)?
+    if n*points.len()>2097152 { fail invalid("El recorte animado es demasiado complejo.") }
+    let extra = s[0..start].clone()
+    extra.push(s[stop+1..s.len()])
+    let part = e.clone()
+    for i in 0..n {
+        let when = i.to_f64()*frame
+        let until = (when+frame).min(duration)
+        let now = (when+until)*0.5
+        let m = move_part(now,t1,t2)
+        part.start=e.start+when
+        part.stop=e.start+until
+        part.tags="\\clip(${draw(points,x+dx*m,y+dy*m)})"
+        part.tags.push(clock_tags(extra,when,duration)?)
+        if e.position>=2 {
+            let fraction = move_part(now,e.t1,e.t2)
+            part.position=1
+            part.x=between(e.x,e.x2,fraction)
+            part.y=between(e.y,e.y2,fraction)
+        }
+        out.emit(job,fx,u,d,part)?
+    }
+}

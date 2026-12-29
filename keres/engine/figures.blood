@@ -1,0 +1,463 @@
+namespace kite
+
+pub fn graph_helpers() -> str {
+    r#"
+local function graph_value(value,default)
+  value=resolve(value)
+  if value==nil then return default end
+  return value
+end
+function shape.polyline(paths,integral,...)
+  if select('#',...)>0 then error('shape.polyline admite trazos y redondeo.') end
+  paths=resolve(paths)
+  if type(paths)=='table' and type(paths[1])=='number' then paths={paths} end
+  return native('polyline',paths,graph_value(integral,false))
+end
+function graph.banner(width,height,mode,border)
+  return native('banner',graph_value(width,200),graph_value(height,50),graph_value(mode,'[]'),resolve(border))
+end
+function graph.line(points,border)
+  points=graph_value(points,l.raw:match('\\i?clip%b()'))
+  if type(points)=='table' then
+    local data={}
+    for i=1,list_size(points,'graph.line') do
+      local pair=resolve(points[i])
+      if type(pair)~='table' or list_size(pair,'graph.line')~=2 then
+        error('El tramo '..i..' de graph.line requiere {ángulo, longitud}.')
+      end
+      data[2*i-1]=finite(pair[1],'El ángulo del tramo '..i..' de graph.line')
+      data[2*i]=finite(pair[2],'La longitud del tramo '..i..' de graph.line')
+    end
+    points=data
+  end
+  return native('line_strip',points,graph_value(border,5*ratio))
+end
+local function sectors(key,count,size,angles,border,gap,tags,tips)
+  local slices=key=='cake' and type(angles)=='table' and type(angles[1])=='table'
+  if slices then
+    if list_size(angles,'graph.cake')~=1 then error('Agrupa todos los ángulos de los sectores de graph.cake en una sola lista.') end
+    angles=angles[1]
+  end
+  local series=type(angles)=='table'
+  if not series then angles={angles} end
+  tips=resolve(tips) or {}
+  if type(tips)~='table' then error('Los extremos de graph.'..key..' deben estar en una tabla.') end
+  for i in pairs(tips) do
+    if type(i)~='number' or i~=floor(i) or i<1 or i>4 then error('Los extremos de graph.'..key..' admiten índices entre 1 y 4.') end
+  end
+  local path=native(key,count,size,angles,graph_value(border,0),graph_value(gap,0),slices and 1 or 0,resolve(tips[1]),resolve(tips[2]),resolve(tips[3]),resolve(tips[4]))
+  tags=resolve(tags)
+  if series and tags then return shape.fusion(path,tags) end
+  return path
+end
+function graph.cake(radius,angles,border,gap,tags,tips)
+  return sectors('cake',0,graph_value(radius,50),graph_value(angles,225),border,gap,tags,tips)
+end
+function graph.polygon(count,height,angles,border,gap,tags,tips)
+  return sectors('polygon',graph_value(count,6),graph_value(height,100*ratio),graph_value(angles,360),border,gap,tags,tips)
+end
+function shape.fusion(shapes,tags)
+  shapes=resolve(shapes) or {shape.rectangle,shape.circle}
+  tags=resolve(tags)
+  if type(shapes)=='string' then shapes=shape.divide(shape.origin(shapes)) end
+  local n=list_size(shapes,'shape.fusion')
+  local k=tags and list_size(tags,'las etiquetas de shape.fusion') or n
+  if n==0 or k==0 then error('shape.fusion requiere al menos un dibujo y una etiqueta por lista.') end
+  local paths,w,h={},0,0
+  for i=1,n do
+    paths[i]=shape.ASSDraw3(shapes[i])
+    if type(paths[i])~='string' then error('El elemento '..i..' de shape.fusion requiere un dibujo ASS.') end
+    local _,_,x,y=shape.info(paths[i])
+    w,h=math.max(w,x),math.max(h,y)
+  end
+  local mark='m 0 0 l '..w..' 0 m 0 '..h..' l '..w..' '..h..' '
+  for i=1,n do
+    local tag
+    if tags then tag=tags[(i-1)%k+1] else tag='\\1c'..color.random(nil,82) end
+    if type(tag)~='string' then error('La etiqueta '..i..' de shape.fusion debe ser texto.') end
+    local path=shape.displace(mark..paths[i],(1+n/2-i)*w,0.5*h,'center')
+    paths[i]='{'..tag:gsub('^{(.*)}$','%1')..'}'..path
+  end
+  return table.concat(paths)
+end
+"#
+}
+
+priv fn banner_edge(mode: u8,right: bool,width: f64,height: f64,mut out: str) fails { lua.Error } {
+    let path=match mode {
+        '[' | ']' => "m 0 0 l 0 100",
+        '<' | '>' => if (mode=='<')!=right { "m 28.86 0 l 0 50 l 28.86 100" } else { "m 0 0 l 28.86 50 l 0 100" },
+        '/' => "m 28.86 0 l 0 100",
+        '\\' => "m 0 0 l 28.86 100",
+        '(' | ')' => if (mode=='(')!=right { "m 50 0 b 22 0 0 22 0 50 b 0 78 22 100 50 100" } else {
+            "m 0 0 b 17.59 9.97 28.88 28.45 28.88 50 b 28.88 71.55 17.59 90.03 0 100"
+        },
+        _ => fail invalid("Elige dos extremos para graph.banner entre [ ] < > ( ) / o \\."),
+    }
+    for p in coords(path)? {
+        let x=p.x*height/100.0
+        let y=p.y*height/100.0
+        if right {
+            add_point(mut out,if p.cmd=="m" { "l" } else { p.cmd },width-x,height-y)
+        } else { add_point(mut out,p.cmd,x,y) }
+    }
+}
+
+priv fn banner_path(mode: str,w: f64,h: f64) -> str fails { lua.Error } {
+    let path=""
+    banner_edge(mode.byte(0),false,w,h,mut path)?
+    banner_edge(mode.byte(1),true,w,h,mut path)?
+    path
+}
+
+priv fn banner_margin(side: u8,inset: u8,b: f64) -> f64 {
+    if side==inset { 2.0*b } else if side=='/' || side=='\\' { 1.5*b } else { b }
+}
+
+pub fn banner(a: [lua.Value]) -> str fails { lua.Error } {
+    if a.len()<4 { fail invalid("graph.banner necesita ancho, altura y extremos.") }
+    let w=expect_number(a[1],"El ancho de graph.banner")?
+    let h=expect_number(a[2],"La altura de graph.banner")?
+    let mode=string_arg(a,3)
+    if w<=0.0 || h<=0.0 { fail invalid("Usa un ancho y una altura positivos en graph.banner.") }
+    if mode.len()!=2 { fail invalid("El modo de graph.banner requiere dos extremos, por ejemplo «[]» o «<>».") }
+    let path=banner_path(mode,w,h)?
+    if a.len()<5 || a[4] is .Nil { return path }
+    let border=expect_number(a[4],"El borde de graph.banner")?
+    if border<0.0 { fail invalid("El borde de graph.banner debe ser cero o positivo.") }
+    if border==0.0 { return path }
+    let left=banner_margin(mode.byte(0),'>',border)
+    let right=banner_margin(mode.byte(1),'<',border)
+    let outer=banner_path(mode,w+left+right,h+2.0*border)?
+    let inner=coords(reversed(coords(path)?)?)?
+    outer.push(draw(inner,left,border))
+    outer
+}
+
+priv fn stroke_join(p: Point,previous: f64,next: f64,border: f64) -> Point {
+    let turn=next-previous
+    turn-=360.0*((turn+180.0)/360.0).floor()
+    let cosine=std.f64.cos(turn*std.f64.PI/360.0)
+    let offset=if cosine<0.01 {
+        polar(previous+90.0,-border)
+    } else { polar(previous+turn/2.0+90.0,-border/cosine) }
+    Point { x:p.x+offset.x,y:p.y+offset.y,cmd:p.cmd.clone() }
+}
+
+priv fn stroke_path(mut out: str,points: Vec<Point>,angles: Vec<f64>,border: f64) fails { lua.Error } {
+    if points.len()<2 { fail invalid("Cada trazo de graph.line necesita al menos dos puntos.") }
+    let edge: Vec<Point>=[]
+    let last=angles[0]
+    for i in 0..points.len() {
+        let p=points[i]
+        let next=if i<angles.len() { angles[i] } else { last }
+        add_point(mut out,p.cmd,p.x,p.y)
+        edge.push(stroke_join(p,last,next,border))
+        last=next
+    }
+    out.push(reversed(edge)?.replace("m","l"))
+}
+
+pub fn line_strip(a: [lua.Value]) -> str fails { lua.Error } {
+    if a.len()<3 || a[1] is .Nil { fail invalid("Indica un dibujo, una lista de tramos o un recorte para graph.line.") }
+    let b=expect_number(a[2],"El grosor de graph.line")?.abs()
+    let path=""
+    let points: Vec<Point>=[]
+    let angles: Vec<f64>=[]
+    if a[1] is .Table(_) {
+        let list=number_list(a[1],"graph.line",65536)?
+        if list.len()%2!=0 { fail invalid("Cada tramo de graph.line requiere un ángulo y una longitud.") }
+        points.push(Point { x:0.0,y:0.0,cmd:"m" })
+        for i in 0..list.len()/2 {
+            let delta=polar(list[i*2],list[i*2+1])
+            let p=points[i]
+            points.push(Point { x:p.x+delta.x,y:p.y+delta.y,cmd:"l" })
+            angles.push(list[i*2])
+        }
+        stroke_path(mut path,points,angles,b)?
+        let data=coords(path)?
+        let box=bounds(data)
+        return draw(data,-box.left,-box.top)
+    }
+    if a[1].to_str().is_none() { fail invalid("graph.line requiere un dibujo o una lista de tramos.") }
+    let data=coords(string_arg(a,1))?
+    if data.len()>65536 { fail invalid("graph.line admite hasta 65 536 puntos.") }
+    for p in data {
+        if !points.is_empty() {
+            if p.cmd=="m" || p.cmd=="n" {
+                stroke_path(mut path,points,angles,b)?
+                points=[]
+                angles=[]
+            } else {
+                let prev=points[points.len()-1]
+                angles.push(std.f64.atan2(prev.y-p.y,p.x-prev.x)*180.0/std.f64.PI)
+            }
+        }
+        points.push(p.clone())
+    }
+    stroke_path(mut path,points,angles,b)?
+    path
+}
+
+priv fn circle_arc(radius: f64,angle: f64) -> Vec<Point> {
+    let points: Vec<Point>=[Point { x:radius,y:0.0,cmd:"m" }]
+    for i in 0..4 {
+        let start=i.to_f64()*90.0
+        if angle<=start { break }
+        let a=polar(start,radius)
+        let d=polar(start+90.0,radius)
+        let b=Point { x:a.x+0.56*d.x,y:a.y+0.56*d.y,cmd:"b" }
+        let c=Point { x:d.x+0.56*a.x,y:d.y+0.56*a.y }
+        let t=(((angle-start)/90.0)*1000.0).round()/1000.0
+        if t>=1.0 {
+            points.push(move b)
+            points.push(move c)
+            points.push(move d)
+        } else if t>0.0 {
+            let cut=cubic_cut(a,b,c,d,t)
+            for j in 0..3 { points.push(cut[j].clone()) }
+        }
+    }
+    points
+}
+
+@derive(Copy)
+priv struct Sector {
+    sides: u64
+    step: f64
+    offset: f64
+    cos_half: f64
+    width: f64
+}
+
+priv fn Sector.radius(s: Sector,h: f64) -> f64 {
+    if s.sides==0 { return h }
+    if s.sides%2==0 { h/(2.0*s.cos_half) } else { h/(1.0+s.cos_half) }
+}
+
+priv fn Sector.arc(s: Sector,radius: f64,angle: f64) -> Vec<Point> {
+    if s.sides==0 { return circle_arc(radius,angle) }
+    let start=Point { x:radius*s.cos_half/std.f64.cos((s.offset-s.step/2.0)*std.f64.PI/180.0),y:0.0,cmd:"m" }
+    let points: Vec<Point>=[start.clone()]
+    let previous=0.0
+    for i in 0..s.sides+1 {
+        let degree=s.offset+i.to_f64()*s.step
+        if degree==0.0 { continue }
+        let target=polar(degree,radius)
+        let point=if degree>=angle-0.0000001 && angle==360.0 { start.clone() }
+            else if degree>angle { between_points(points[points.len()-1],target,(angle-previous)/(degree-previous)) }
+            else { target }
+        point.cmd="l"
+        points.push(move point)
+        if degree>=angle-0.0000001 { break }
+        previous=degree
+    }
+    points
+}
+
+priv fn sector_tip(v: lua.Value,owner: str) -> Vec<Point> fails { lua.Error } {
+    if v is .Nil { return [] }
+    let text=v.to_str() ?? { fail invalid("El remate de $owner debe ser un símbolo o un dibujo ASS.") }
+    let path=match text {
+        "\\" => "m 0 0 l 0 28.86 l 100 0",
+        "/" => "m 0 0 l 100 28.86 l 100 0",
+        "<" => "m 0 0 l 50 -28.86 l 100 0",
+        ">" => "m 0 0 l 50 28.86 l 100 0",
+        "(" => "m 0 0 b 0 28 22 50 50 50 b 78 50 100 28 100 0",
+        ")" => "m 0 0 b 0 -28 22 -50 50 -50 b 78 -50 100 -28 100 0",
+        "v" => "m 0 0 l -25 0 l 25 29 l 75 0 l 50 0",
+        _ => text,
+    }
+    let points=try { coords(path)? } catch {
+        lua.Error { message,.. } => fail invalid("Remate de $owner. $message"),
+    }
+    if points.len()<2 || points.len()>4096 || points[0].dist(points[points.len()-1])<0.005 {
+        fail invalid("El remate de $owner requiere entre 2 y 4096 puntos y debe quedar abierto.")
+    }
+    for i in 1..points.len() {
+        if points[i].cmd=="m" || points[i].cmd=="n" { fail invalid("Usa un solo trazo para cada remate de $owner.") }
+    }
+    points
+}
+
+priv fn connect_arc(mut out: str,a: Point,b: Point,tip: Vec<Point>) {
+    if !tip.is_empty() {
+        let first=tip[0]
+        let last=tip[tip.len()-1]
+        let x=last.x-first.x
+        let y=last.y-first.y
+        let scale=x*x+y*y
+        let u=((b.x-a.x)*x+(b.y-a.y)*y)/scale
+        let v=((b.y-a.y)*x-(b.x-a.x)*y)/scale
+        for i in 1..tip.len() {
+            let tx=tip[i].x-first.x
+            let ty=tip[i].y-first.y
+            add_point(mut out,tip[i].cmd,a.x+u*tx-v*ty,a.y+v*tx+u*ty)
+        }
+    } else { add_point(mut out,"l",b.x,b.y) }
+}
+
+priv struct Endings {
+    start: Vec<Point>
+    finish: Vec<Point>
+    first: f64
+    last: f64
+    extend_start: bool
+    extend_finish: bool
+}
+
+priv fn Sector.ring(s: Sector,radius: f64,angle: f64,border: f64,tips: Endings) -> str fails { lua.Error } {
+    let inner=s.arc(radius,angle)
+    if border==0.0 {
+        let plain="m 0 0 "
+        plain.push(draw(inner).replace("m","l"))
+        plain.push("l 0 0 ")
+        return plain
+    }
+    let outer=s.arc(radius+border/s.cos_half,angle)
+    let result=""
+    let x=inner[0].x
+    let y=0.0
+    if tips.extend_start && s.sides!=0 {
+        let slope=if s.sides%2==0 { s.step/4.0 } else { (s.offset-s.step/2.0)/2.0 }
+        x=outer[0].x-border
+        y=border*std.f64.tan(slope*std.f64.PI/180.0)
+    }
+    add_point(mut result,"m",x,y)
+    if tips.extend_start {
+        let a=Point { x:x,y:tips.first }
+        let b=Point { x:outer[0].x,y:tips.first }
+        add_point(mut result,"l",a.x,a.y)
+        connect_arc(mut result,a,b,tips.start)
+        add_point(mut result,"l",outer[0].x,outer[0].y)
+    } else { connect_arc(mut result,inner[0],outer[0],tips.start) }
+    for i in 1..outer.len() { add_point(mut result,outer[i].cmd,outer[i].x,outer[i].y) }
+    let last=outer[outer.len()-1]
+    let end=inner[inner.len()-1]
+    let heading=angle+90.0
+    if s.sides%2==1 && outer.len()>=2 {
+        let prev=outer[outer.len()-2]
+        heading=std.f64.atan2(prev.y-last.y,last.x-prev.x)*180.0/std.f64.PI
+    }
+    let cap=if tips.finish.is_empty() { end.clone() } else {
+        let normal=polar(heading+90.0,border)
+        Point { x:last.x+normal.x,y:last.y+normal.y }
+    }
+    if tips.extend_finish {
+        let delta=polar(heading,tips.last)
+        let a=Point { x:last.x+delta.x,y:last.y+delta.y }
+        let b=Point { x:cap.x+delta.x,y:cap.y+delta.y }
+        add_point(mut result,"l",a.x,a.y)
+        connect_arc(mut result,a,b,tips.finish)
+        add_point(mut result,"l",end.x,end.y)
+    } else { connect_arc(mut result,last,cap,tips.finish) }
+    if tips.extend_start { inner[0].x=x; inner[0].y=y }
+    let back=coords(reversed(inner)?)?
+    for i in 1..back.len() { add_point(mut result,back[i].cmd,back[i].x,back[i].y) }
+    result
+}
+
+priv fn Sector.expand(s: Sector,mut path: str,points: Vec<Point>,radius: f64) {
+    let whole=if s.sides%2==0 { 2.0*radius } else { 2.0*radius*std.f64.cos(std.f64.PI/(2.0*s.sides.to_f64())) }
+    let extension=(s.width-whole).max(0.0)
+    if extension==0.0 { path.push(draw(points)); return }
+    let left=true
+    for p in points {
+        if p.x==0.0 {
+            add_point(mut path,p.cmd,if left { 0.0 } else { extension },p.y)
+            add_point(mut path,"l",if left { extension } else { 0.0 },p.y)
+            left=!left
+        } else {
+            left=p.x<0.0
+            add_point(mut path,p.cmd,if left { p.x } else { p.x+extension },p.y)
+        }
+    }
+}
+
+pub fn sectors(key: str,a: [lua.Value]) -> str fails { lua.Error } {
+    let owner="graph.$key"
+    if a.len()<11 { fail invalid("Faltan los parámetros de $owner.") }
+    let n=if key=="polygon" { expect_number(a[1],"El número de lados de $owner")?.ceil().abs().max(3.0) } else { 0.0 }
+    if n>4096.0 { fail invalid("$owner admite hasta 4096 lados.") }
+    let height=0.0
+    let width=0.0
+    if n>0.0 && a[2] is .Table(_) {
+        let size=number_list(a[2],"Las dimensiones de $owner",2)?
+        if size.is_empty() { fail invalid("Indica la altura o {altura, ancho} en $owner.") }
+        height=size[0]
+        if size.len()==2 { width=size[1] }
+    } else {
+        height=expect_number(a[2],if n>0.0 { "La altura de $owner" } else { "El radio de $owner" })?
+    }
+    let angles=number_list(a[3],"Los ángulos de $owner",4096)?
+    if angles.is_empty() { fail invalid("Indica al menos un ángulo en $owner.") }
+    let border=expect_number(a[4],"El borde de $owner")?
+    let space=expect_number(a[5],"La separación de $owner")?
+    let slices=arg(a,6)!=0.0
+    if height<=0.0 || width<0.0 || border<0.0 {
+        fail invalid("Usa un tamaño positivo y un borde de cero o más en $owner.")
+    }
+    numeric_option(a,7,"La extensión inicial de $owner")?
+    numeric_option(a,8,"La extensión final de $owner")?
+    let tips=Endings {
+        start:sector_tip(a[9],owner)?,finish:sector_tip(a[10],owner)?,
+        first:arg(a,7),last:arg(a,8),extend_start:!(a[7] is .Nil),extend_finish:!(a[8] is .Nil)
+    }
+    let step=if n>0.0 { 360.0/n } else { 0.0 }
+    let sector=Sector {
+        sides:n.to_u64(),step:step,width:width,cos_half:std.f64.cos(step*std.f64.PI/360.0),
+        offset:if n.to_u64()%2==0 { 0.0 } else { 90.0-step*(90.0/step).floor() }
+    }
+    let estimate=if n==0.0 { 13 } else { n.to_u64()+2 }
+    if (2*estimate+tips.start.len()+tips.finish.len()+6)*angles.len()>131072 {
+        fail invalid("El dibujo de $owner supera el límite de puntos. Reduce los lados o la cantidad de ángulos.")
+    }
+    let out=""
+    let rotation=0.0
+    for raw in angles {
+        let angle=raw-360.0*(raw/360.0).floor()
+        if angle==0.0 && raw>0.0 { angle=360.0 }
+        if height<=0.0 || height+border>10000000.0 { fail invalid("Revisa el tamaño y la separación de $owner.") }
+        let radius=sector.radius(height)
+        let path=sector.ring(radius,angle,border,tips)?
+        if slices {
+            for point in coords(path)? {
+                let (x,y)=rotate_point(point.x,point.y,rotation)
+                add_point(mut out,point.cmd,x,y)
+            }
+            rotation+=space+raw
+        } else {
+            if width==0.0 { out.push(path) } else { sector.expand(mut out,coords(path)?,radius) }
+            height+=if n==0.0 { border+space } else { 2.0*(border+space/sector.cos_half) }
+        }
+    }
+    let data=coords(out)?
+    let box=bounds(data)
+    draw(data,-box.left,-box.top)
+}
+
+pub fn polyline(a: [lua.Value]) -> str fails { lua.Error } {
+    if a.len()<3 { fail invalid("shape.polyline necesita al menos una lista de puntos.") }
+    let n=vec_len(a[1])
+    if n==0 || n>4096 { fail invalid("Usa entre 1 y 4096 trazos en shape.polyline.") }
+    let integral=a[2] is .Bool(true)
+    if !integral && !(a[2] is .Bool(false)) { fail invalid("El redondeo de shape.polyline debe ser true o false.") }
+    let out=""
+    let total:u64=0
+    for i in 1..n+1 {
+        let path=at(a[1],i) ?? lua.Value.Nil
+        let values=number_list(path,"El trazo $i de shape.polyline",131072)?
+        if values.len()<4 || values.len()%2!=0 {
+            fail invalid("El trazo $i de shape.polyline requiere al menos dos pares de coordenadas X, Y.")
+        }
+        total+=values.len()/2
+        if total>131072 { fail invalid("El dibujo de shape.polyline supera los 131 072 puntos.") }
+        for k in 0..values.len()/2 {
+            let x=values[2*k]
+            let y=values[2*k+1]
+            if integral { x=x.to_i64().to_f64(); y=y.to_i64().to_f64() }
+            add_point(mut out,if k==0 { "m" } else { "l" },x,y)
+        }
+    }
+    out
+}

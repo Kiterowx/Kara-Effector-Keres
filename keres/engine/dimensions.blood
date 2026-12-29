@@ -1,0 +1,203 @@
+namespace kite
+
+pub fn amount(v: lua.Value,b: Box,label: str) -> f64 fails { lua.Error } {
+    if v.to_str() is .Some(s) {
+        let n=relative(s,b) ?? {
+            fail invalid("$label admite un número o una expresión con x (ancho) e y (alto). Revisa \"${excerpt(s,56)}\".")
+        }
+        return expect_number(.Num(n),label)?
+    }
+    expect_number(v,label)?
+}
+
+priv fn dimension(a: [lua.Value],i: u64,b: Box,label: str) -> f64 fails { lua.Error } {
+    if i>=a.len() || a[i] is .Nil { return 0.0 }
+    amount(a[i],b,label)?
+}
+
+priv fn pair_value(raw: str) -> Option<Point> {
+    if raw.len()>512 { return .None }
+    let x=0.0
+    let y=0.0
+    let n:u64=0
+    for s in raw.replace("\t"," ").split(" ") {
+        if s.is_empty() { continue }
+        if n==2 { return .None }
+        let value=std.num.parse_f64(s) ?? { return .None }
+        if !value.is_finite() || value.abs()>2147483647.0 { return .None }
+        if n==0 { x=value } else { y=value }
+        n+=1
+    }
+    if n==2 { .Some(Point { x:x,y:y }) } else { .None }
+}
+
+priv fn ref_point(v: lua.Value) -> Point fails { lua.Error } {
+    if v.to_str() is .Some(s) && pair_value(s) is .Some(p) { return p }
+    if vec_len(v)==2 {
+        let x=expect_number(at(v,1) ?? lua.Value.Nil,"La coordenada X de shape.ratio")?
+        let y=expect_number(at(v,2) ?? lua.Value.Nil,"La coordenada Y de shape.ratio")?
+        return Point { x:x,y:y }
+    }
+    fail invalid("Los puntos de referencia de shape.ratio se escriben como \"x y\" o {x, y}.")
+}
+
+priv fn distance_scale(v: lua.Value,points: Vec<Point>,b: Box) -> f64 fails { lua.Error } {
+    let reference=at(v,1) ?? lua.Value.Nil
+    let target=amount(at(v,2) ?? lua.Value.Nil,b,"La distancia de shape.ratio")?
+    let distance=b.w
+    if reference is .Bool(false) && points.len()>1 {
+        distance=points[0].dist(points[points.len()-1])
+    } else if vec_len(reference)==2 {
+        let start=ref_point(at(reference,1) ?? lua.Value.Nil)?
+        let end=ref_point(at(reference,2) ?? lua.Value.Nil)?
+        distance=start.dist(end)
+    } else if reference.to_str() is .Some(s) && pair_value(s) is .Some(p) {
+        distance=std.f64.sqrt(p.x*p.x+p.y*p.y)
+    } else {
+        fail invalid("La referencia de shape.ratio necesita dos puntos o false para usar los extremos del dibujo.")
+    }
+    if distance==0.0 { distance=b.w }
+    if distance==0.0 { fail invalid("La distancia de referencia y el ancho de la figura son cero en shape.ratio.") }
+    target/distance
+}
+
+priv fn span(v: lua.Value,b: Box,base: f64,resize: bool,label: str) -> f64 fails { lua.Error } {
+    if v is .Table(t) {
+        if t.len()!=1 { fail invalid("$label necesita un único valor entre llaves.") }
+        let x=amount(at(v,1) ?? lua.Value.Nil,b,label)?
+        return if resize { base+x } else if base>0.0 { x/base } else { 1.0 }
+    }
+    amount(v,b,label)?
+}
+
+priv fn anchor(start: f64,extent: f64,scale: f64,side: u64) -> f64 {
+    let fraction=side.to_f64()*0.5
+    let base=start+extent*fraction
+    let dest=if scale<0.0 { start+extent*(1.0-fraction) } else { base }
+    base-scale*dest
+}
+
+pub fn resized(key: str,a: [lua.Value],points: Vec<Point>,b: Box) -> str fails { lua.Error } {
+    let size=key=="size"
+    numeric_option(a,4,"La alineación de shape.$key")?
+    let align=arg(a,4)
+    if align!=align.floor() || align<0.0 || align>9.0 {
+        fail invalid("La alineación de shape.$key debe ser un entero del 0 al 9.")
+    }
+    let has_x=a.len()>2 && !(a[2] is .Nil)
+    let has_y=a.len()>3 && !(a[3] is .Nil)
+    let w=if size { b.w } else { 1.0 }
+    if has_x {
+        if !size && vec_len(a[2])==2 { w=distance_scale(a[2],points,b)? }
+        else { w=span(a[2],b,b.w,size,"El ancho de shape.$key")? }
+    }
+    let h=w
+    if has_y {
+        h=span(a[3],b,b.h,size,"El alto de shape.$key")?
+        if !size && !has_x && a[3] is .Table(_) { w=h }
+    } else if size && has_x && a[2] is .Table(_) { h=b.h+w-b.w }
+    let rx=if !size { w } else if b.w>0.0 { w/b.w } else { 1.0 }
+    let ry=if !size { h } else if b.h>0.0 { h/b.h } else { 1.0 }
+    if size && w==0.0 { rx=ry }
+    if size && h==0.0 { ry=rx }
+    let tx=0.0
+    let ty=0.0
+    if align>0.0 {
+        let n=align.to_u64()-1
+        tx=anchor(b.left,b.w,rx,n%3)
+        ty=anchor(b.top,b.h,ry,2-n/3)
+    }
+    let out=""
+    for p in points { add_point(mut out,p.cmd,p.x*rx+tx,p.y*ry+ty) }
+    out
+}
+
+pub fn displaced(a: [lua.Value],points: Vec<Point>,b: Box) -> str fails { lua.Error } {
+    let src=string_arg(a,2)
+    let mode=string_arg(a,4)
+    let x=0.0
+    let y=0.0
+    if src=="origin" || src=="incenter" || src=="center" || src=="first" || src=="last" {
+        mode=src
+    } else if a.len()>2 && a[2] is .Table(t) {
+        if t.len()!=2 { fail invalid("El desplazamiento polar de shape.displace necesita {ángulo, distancia}.") }
+        numeric_option(a,2,"El desplazamiento polar de shape.displace",2)?
+        let p=polar(num_at(a[2],1),num_at(a[2],2))
+        x=p.x
+        y=p.y
+    } else if pair_value(src) is .Some(p) {
+        x=p.x
+        y=p.y
+    } else {
+        x=dimension(a,2,b,"El desplazamiento X de shape.displace")?
+        y=dimension(a,3,b,"El desplazamiento Y de shape.displace")?
+    }
+    if mode=="origin" { x-=b.left; y-=b.top }
+    else if mode=="center" || mode=="incenter" { x-=b.left+b.w/2.0; y-=b.top+b.h/2.0 }
+    else if mode=="first" || mode=="last" {
+        if points.is_empty() { return "" }
+        let p=points[if mode=="first" { 0u64 } else { points.len()-1 }]
+        x-=p.x
+        y-=p.y
+    } else if !mode.is_empty() || (a.len()>4 && !(a[4] is .Nil)) {
+        fail invalid("El modo de shape.displace debe ser origin, center, incenter, first o last.")
+    }
+    draw(points,x,y)
+}
+
+priv fn shape_axis(a: [lua.Value],i: u64,key: str,default_axis: str) -> str fails { lua.Error } {
+    if i>=a.len() || a[i] is .Nil { return default_axis.clone() }
+    let s=string_arg(a,i)
+    if s!="x" && s!="y" && s!="xy" && s!="yx" {
+        fail invalid("El eje de shape.$key debe ser x, y o xy. Recibido \"${excerpt(s,30)}\".")
+    }
+    s
+}
+
+pub fn reflected(a: [lua.Value],points: Vec<Point>,b: Box) -> str fails { lua.Error } {
+    let dir=shape_axis(a,2,"reflect","y")?
+    let offset=dimension(a,3,b,"La referencia de shape.reflect")?
+    let rel=if dir.len()==2 { -offset } else { offset }
+    let out=""
+    for p in points {
+        let x=if dir=="x" { p.x } else { rel-p.x }
+        let y=if dir=="y" { p.y } else { rel-p.y }
+        add_point(mut out,p.cmd,x,y)
+    }
+    out
+}
+
+priv fn skew(v: lua.Value,b: Box) -> (f64,bool) fails { lua.Error } {
+    if v is .Table(t) {
+        if t.len()!=1 { fail invalid("El valor proporcional de shape.oblique necesita un solo número.") }
+        return (amount(at(v,1) ?? lua.Value.Nil,b,"La inclinación de shape.oblique")?,true)
+    }
+    (amount(v,b,"La inclinación de shape.oblique")?,false)
+}
+
+priv fn slope(x: f64,start: f64,extent: f64,proportional: bool) -> f64 {
+    if !proportional { return 1.0 }
+    let center=start+extent*0.5
+    let base=if center==0.0 { extent*0.5 } else { center.abs() }
+    if base==0.0 { 0.0 } else { (x-center)/base }
+}
+
+pub fn oblique(a: [lua.Value],points: Vec<Point>,b: Box) -> str fails { lua.Error } {
+    if a.len()<3 || a[2] is .Nil { fail invalid("Falta la inclinación de shape.oblique.") }
+    let t=a[2]
+    let dir=shape_axis(a,3,"oblique",if t is .Table(_) { "xy" } else { "x" })?
+    if t is .Table(values) && (values.is_empty() || values.len()>2) {
+        fail invalid("shape.oblique necesita uno o dos valores de inclinación.")
+    }
+    let (h,hp)=if t is .Table(_) { skew(at(t,1) ?? lua.Value.Nil,b)? } else { skew(t,b)? }
+    let (v,vp)=if dir=="y" { (h,hp) } else if dir.len()==2 && vec_len(t)>1 {
+        skew(at(t,2) ?? lua.Value.Nil,b)?
+    } else { (0.0f64,false) }
+    let out=""
+    for p in points {
+        let dx=if dir=="y" || b.h==0.0 { 0.0 } else { h*slope(p.x,b.left,b.w,hp)*(p.y-b.top)/b.h }
+        let dy=if b.w==0.0 { 0.0 } else { v*slope(p.y,b.top,b.h,vp)*(p.x+dx-b.left)/b.w }
+        add_point(mut out,p.cmd,p.x+dx,p.y+dy)
+    }
+    out
+}

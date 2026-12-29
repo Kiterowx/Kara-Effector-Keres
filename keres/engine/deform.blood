@@ -1,0 +1,173 @@
+namespace kite
+
+priv fn deviation(radius: f64,step: f64,seed: f64) -> f64 {
+    let n=(radius.abs()/step).round()
+    if n<=0.0 { return 0.0 }
+    let value = (1.0+(jitter(seed)*n).floor())*step
+    if jitter(seed+1.0)<0.5 { -value } else { value }
+}
+
+pub fn noise(a: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+    for i in 2u64..13 {
+        if i!=7 { numeric_option(a,i,"El argumento $i de shape.noise")? }
+    }
+    let step = arg(a,8)
+    let points = coords(string_arg(a,1))?
+    if step!=0.0 { points=subdivide(points,step.abs())? }
+    let precision = arg(a,12,0.1)
+    if precision<0.000001 { fail invalid("La precisión del desplazamiento debe ser al menos 0.000001.") }
+    let count = bound(arg(a,2),1024)?
+    let low = arg(a,3,1.0)
+    let high = arg(a,4,low)
+    let dx = arg(a,5)
+    let dy = arg(a,6)
+    let seed = arg(a,7)*65535.0
+    let ox = arg(a,9)
+    let oy = arg(a,10)
+    let angle = arg(a,11)
+    let diagonal = polar(angle,1.0)
+    if count*points.len()>1048576 { fail invalid("Demasiados puntos para generar la secuencia de figuras.") }
+    let result: Vec<lua.Entry> = []
+    for i in 0..count {
+        let path = ""
+        let factor = between(low,high,i.to_f64()/(count-1).to_f64().max(1.0))
+        for p in points {
+            seed+=4.0
+            let rx = deviation(dx,precision,seed)
+            let x = if angle==0.0 { rx } else { diagonal.x*rx }
+            let y = if angle==0.0 { deviation(dy,precision,seed+2.0) }
+                else if dx!=0.0 { diagonal.y*rx*dy/dx } else { diagonal.y*deviation(dy,precision,seed+2.0) }
+            add_point(mut path,p.cmd,p.x*factor+ox+x,p.y*factor+oy+y)
+        }
+        push_val(mut result,lua.Value.from_str(path))
+    }
+    [.Table(move result)]
+}
+
+pub fn morph_step(p: Vec<Point>,q: Vec<Point>,t: f64) -> str {
+    let result = ""
+    for k in 0..p.len() {
+        let x = p[k]
+        let y = q[k]
+        add_point(mut result,x.cmd,between(x.x,y.x,t),between(x.y,y.y,t))
+    }
+    result
+}
+
+pub fn morph(a: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+    if a.len()<5 { fail invalid("Faltan parámetros de shape.morphism.") }
+    let size = expect_number(a[1],"El número de pasos de shape.morphism")?
+    let power = expect_number(a[4],"La aceleración de shape.morphism")?
+    if size<=0.0 || size>1024.0 || power<=0.0 { fail invalid("Usa de 1 a 1024 pasos y una aceleración positiva en shape.morphism.") }
+    let n = size.ceil().max(2.0).to_u64()
+    let first = string_arg(a,2)
+    let last = string_arg(a,3)
+    if first.trim().is_empty() && last.trim().is_empty() { return [.Table([])] }
+    let (p,q) = align_paths(coords(first)?,coords(last)?)?
+    if n*p.len()>1048576 { fail invalid("La transformación supera 1 048 576 puntos. Reduce los pasos o el tamaño del dibujo.") }
+    let result: Vec<lua.Entry> = []
+    for i in 0..n {
+        let t = i.to_f64()/(n-1).to_f64()
+        let path = morph_step(p,q,if power==1.0 { t } else { std.f64.pow(t,power) })
+        push_val(mut result,lua.Value.from_str(path))
+    }
+    [.Table(move result)]
+}
+
+priv fn turn_path(mut path: Vec<Point>,angle: f64,center: bool) {
+    let b = bounds(path)
+    let ox = if center { b.left+b.w*0.5 } else { 0.0 }
+    let oy = if center { b.top+b.h*0.5 } else { 0.0 }
+    for i in 0..path.len() {
+        let (x,y) = rotate_point(path[i].x-ox,path[i].y-oy,angle)
+        path[i].x = ((x+ox)*100.0).round()/100.0
+        path[i].y = ((y+oy)*100.0).round()/100.0
+    }
+}
+
+pub fn warp(a: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+    if a.len()<6 { fail invalid("Faltan parámetros para deformar el dibujo.") }
+    for i in 2u64..10 {
+        if i!=3 { numeric_option(a,i,"El parámetro $i de la deformación")? }
+    }
+    let step = expect_number(a[2],"El paso de la deformación")?.abs()
+    let path = coords(string_arg(a,1))?
+    if step>0.0 { path=subdivide(path,step)? }
+    let angle=arg(a,9)
+    let center=arg(a,10)!=0.0
+    if angle!=0.0 { turn_path(mut path,angle,center) }
+    let phase=arg(a,6)
+    let origin=arg(a,13)!=0.0
+    if a.len()<=12 || (a[12] is .Nil) {
+        return as_text(warp_frame(mut path,a,phase,origin)?)
+    }
+    let count=expect_number(a[12],"La cantidad de cuadros de shape.wave")?
+    if count<1.0 || count>1024.0 || count!=count.floor() {
+        fail invalid("La opción frames de shape.wave debe ser un entero de 1 a 1024.")
+    }
+    let n=count.to_u64()
+    if n*path.len()>1048576 { fail invalid("La secuencia de shape.wave supera 1 048 576 puntos. Reduce la cantidad de cuadros o aumenta el paso.") }
+    let result: Vec<lua.Entry>=[]
+    for i in 0..n {
+        let offset=phase+2.0*std.f64.PI*i.to_f64()/count
+        let frame=path.clone()
+        push_val(mut result,lua.Value.from_str(warp_frame(mut frame,a,offset,origin)?))
+    }
+    [.Table(move result)]
+}
+
+priv fn warp_frame(mut path: Vec<Point>,a: [lua.Value],phase: f64,origin: bool) -> str fails { lua.Error } {
+    let kind = string_arg(a,3)
+    let amount = expect_number(a[4],"La amplitud de la deformación")?
+    let frequency = expect_number(a[5],"La frecuencia de la onda")?*std.f64.PI
+    let offset = arg(a,7)
+    let stretch = arg(a,8,1.0)
+    let angle = arg(a,9)
+    let center = arg(a,10)!=0.0
+    let separate = arg(a,11)!=0.0
+    let b = bounds(path)
+    let cx = b.left+b.w*0.5
+    let cy = b.top+b.h*0.5
+    for i in 0..path.len() {
+        let x = path[i].x
+        let y = path[i].y
+        if kind=="twist" {
+            let t = i.to_f64()/(path.len()-1).to_f64().max(1.0)
+            let (u,v) = rotate_point(x-cx,y-cy,amount*std.f64.sin(t*std.f64.PI))
+            path[i].x = cx+u
+            path[i].y = cy+v
+        } else if kind=="radial" {
+            let r = std.f64.sqrt((x-cx)*(x-cx)+(y-cy)*(y-cy))
+            if r>0.0 {
+                path[i].x += (x-cx)*amount/r
+                path[i].y += (y-cy)*amount/r
+            } else { path[i].x += amount }
+        } else if kind=="y" || kind=="xy" {
+            let t = (x-b.left)/b.w.max(0.01)
+            let sign = if separate && y<=cy { -1.0 } else { 1.0 }
+            let v = y*stretch+offset+sign*amount*std.f64.sin(t*frequency+phase)
+            path[i].y = (v*100.0).round()/100.0
+        }
+    }
+    if kind=="x" || kind=="xy" {
+        let ext = bounds(path)
+        for i in 0..path.len() {
+            let y = path[i].y
+            let t = (y-ext.top)/ext.h.max(0.01)
+            let sign = if separate && path[i].x<=cx { -1.0 } else { 1.0 }
+            path[i].x += offset+sign*amount*std.f64.sin(t*frequency+phase)
+            if kind=="x" { path[i].y = y*stretch }
+        }
+    }
+    if angle!=0.0 { turn_path(mut path,-angle,center) }
+    for p in path {
+        if !p.x.is_finite() || !p.y.is_finite() || p.x.abs()>2147483647.0 || p.y.abs()>2147483647.0 {
+            fail invalid("Coordenadas fuera de rango al deformar el dibujo.")
+        }
+    }
+    if origin {
+        let ext=bounds(path)
+        return draw(path,-ext.left,-ext.top)
+    }
+    draw(path)
+}

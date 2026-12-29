@@ -1,0 +1,608 @@
+namespace kite
+
+pub fn excerpt(s: str, limit: u64 = 164) -> str {
+    if s.len() <= limit { return s.clone() }
+    let n = limit
+    while n > 0 && s.byte(n) >= 128 && s.byte(n) < 192 { n -= 1 }
+    "${s[0..n]}…"
+}
+
+pub fn phase_name(mode: str) -> str {
+    match mode {
+        "LIfx" => "Intro",
+        "HLfx" => "Activa",
+        "LOfx" => "Cierre",
+        "SHfx" => "Shape",
+        "TLfx" => "Traducción",
+        "FTfx" => "Función",
+        _ => "",
+    }
+}
+
+pub fn unit_name(template: str) -> str {
+    if template.contains("Char") { "carácter" }
+    else if template.contains("Word") { "palabra" }
+    else if template == "Line" || template == "Translation Line" { "" }
+    else if template == "Furi" { "furigana" }
+    else { "sílaba" }
+}
+
+pub fn Effect.expression(f: Effect, id: u64) -> str {
+    match id {
+        12 => f.start.clone(),
+        13 => f.stop.clone(),
+        14 => f.fun_x.clone(),
+        15 => f.fun_y.clone(),
+        16 => f.from.clone(),
+        17 => f.to.clone(),
+        18 => f.cx.clone(),
+        19 => f.cy.clone(),
+        20 => f.scale_x.clone(),
+        21 => f.scale_y.clone(),
+        22 => f.align.clone(),
+        23 => f.layer.clone(),
+        24 => f.move_x.clone(),
+        25 => f.move_y.clone(),
+        26 => f.move_t.clone(),
+        27 => f.loops.clone(),
+        28 => f.size.clone(),
+        29 => f.result.clone(),
+        30 => f.tags.clone(),
+        31 => f.variables.clone(),
+        _ => "",
+    }
+}
+
+priv fn bad_argument(s: str) -> str {
+    let parts = s.split("'")
+    if parts.len()!=3 { return "Argumento incorrecto. Revisa los valores de la función." }
+    let n = if parts[0].contains("#") { " ${parts[0].split("#")[1].split(" ")[0]}" } else { "" }
+    let name = parts[1]
+    let reason = match parts[2].trim() {
+        "(table expected)" => "Se esperaba una tabla.",
+        "(function expected)" => "Se esperaba una función.",
+        "(string expected)" => "Se esperaba texto.",
+        "(string/function/table expected)" => "Se esperaba texto, una función o una tabla.",
+        "(number expected)" => "Se esperaba un número.",
+        "(nil or table expected)" => "Se esperaba nil o una tabla.",
+        "(no value)" | "(value expected)" => "Falta un valor.",
+        "(interval is empty)" => "El límite inferior supera al superior.",
+        "(array too big)" => "La tabla es demasiado grande.",
+        "(base out of range)" => "Usa una base del 2 al 36.",
+        "(position out of bounds)" | "(index out of range)" => "Índice fuera de rango.",
+        _ => "Revisa el valor.",
+    }
+    "Argumento$n de $name. $reason"
+}
+
+pub fn translated_error(s: str) -> str {
+    if s.starts_with("bad argument ") { return bad_argument(s) }
+    if s.starts_with("invalid value (") && s.ends_with("in table for 'concat'") {
+        let parts=s.split(" at index ")
+        let index=if parts.len()==2 { " en la posición ${parts[1].split(" ")[0]}" } else { "" }
+        let kind=if s.contains("(table)") { "una tabla" } else if s.contains("(function)") { "una función" }
+            else if s.contains("(nil)") { "nil" } else { "un valor lógico" }
+        return "table.concat necesita texto o números. Se recibió $kind$index."
+    }
+    if s.starts_with("attempt to call field '") || s.starts_with("attempt to call global '") {
+        let name = s.split("'")[1]
+        return "No se encontró la función \"$name\". Comprueba el nombre y su definición."
+    }
+    if s.starts_with("attempt to perform arithmetic") {
+        if s.contains("nil") { return "Falta un valor numérico (nil). Comprueba los nombres y el orden de las variables." }
+        if s.contains("string") { return "Se esperaba un número y se recibió texto." }
+        if s.contains("table") { return "Se esperaba un número y se recibió una tabla." }
+        return "La operación necesita números. Revisa los tipos de los operandos."
+    }
+    if s.starts_with("attempt to call a nil value") { return "La función no está definida. Revisa su nombre." }
+    if s.starts_with("attempt to call ") { return "El valor que intentas llamar no es una función." }
+    if s.starts_with("attempt to index a nil value") { return "Falta la tabla (nil). Comprueba el nombre y el índice." }
+    if s.starts_with("attempt to index ") { return "Se esperaba una tabla para consultar el índice." }
+    if s.starts_with("attempt to concatenate a nil value") { return "No se puede unir texto con un valor ausente (nil)." }
+    if s.starts_with("attempt to concatenate ") { return "Solo se pueden unir textos y números con el operador \"..\"." }
+    if s.starts_with("attempt to get length of a nil") { return "Falta el texto o la tabla (nil) cuya longitud se pide con #." }
+    if s.starts_with("attempt to get length ") { return "El operador # necesita un texto o una tabla." }
+    if s.starts_with("attempt to compare") {
+        if s.contains("nil") { return "Falta un valor (nil) en la comparación." }
+        if s.contains("number") {
+            if s.contains("string") { return "Se comparó un número con texto. Escribe los valores numéricos sin comillas." }
+            if s.contains("boolean") { return "Se comparó un número con true o false. Usa dos números para comparar cantidades." }
+            if s.contains("table") { return "Se comparó un número con una tabla. Elige el valor que quieres comparar mediante su índice." }
+        }
+        return "Compara dos números o dos textos del mismo tipo."
+    }
+    if s.starts_with("'for' ") { return "El inicio, el límite y el paso del bucle for deben ser números." }
+    if s.starts_with("wrong number of arguments to '") { return "Cantidad incorrecta de argumentos para ${s.split("'")[1]}." }
+    if s.contains("step limit") || s=="script exceeded maximum execution steps" { return "La fórmula superó el límite de instrucciones. Revisa los bucles." }
+    if s.contains("memory limit") || s.starts_with("script exceeded maximum ") { return "La fórmula superó el límite de memoria. Reduce los datos temporales." }
+    if s.contains("call depth") || s=="stack overflow" { return "Demasiadas llamadas encadenadas. Revisa la recursión." }
+    if s=="table index is nil" || s=="table index is NaN" { return "El índice de la tabla no puede ser nil ni NaN." }
+    if s=="cannot convert cyclic table" { return "La tabla contiene una referencia a sí misma." }
+    if s=="maximum table nesting depth exceeded" { return "La tabla tiene demasiados niveles." }
+    if s=="assertion failed!" { return "No se cumplió la condición de assert." }
+    if s.starts_with("malformed pattern") || s=="invalid pattern capture" || s=="invalid capture index" ||
+        s=="unfinished capture" || s=="missing '[' after '%f' in pattern" {
+        return "Patrón de Lua incorrecto. Revisa los escapes, los corchetes y las capturas."
+    }
+    excerpt(s,1024)
+}
+
+priv fn references(mut names: Map<str,bool>,source: str) {
+    let i:u64=0
+    while i<source.len() && names.len()<128 {
+        if !letter(source.byte(i)) { i+=1; continue }
+        let start=i
+        while i<source.len() && (letter(source.byte(i)) || digit(source.byte(i))) { i+=1 }
+        if i-start<=128 { names.insert(source[start..i].clone(),true) }
+    }
+}
+
+priv fn setting_end(source: str,start: u64) -> u64 {
+    let i=start
+    let depth:u64=0
+    let assigned=false
+    while i<source.len() {
+        let skip=literal_end(source,i)
+        if skip>i { i=skip; continue }
+        let c=source.byte(i)
+        if depth==0 && (c=='\n' || c==';' || c==',' && assigned && next_assignment(source,i+1)) { break }
+        if c=='(' || c=='{' || c=='[' { depth+=1 }
+        if depth>0 && (c==')' || c=='}' || c==']') { depth-=1 }
+        if c=='=' { assigned=true }
+        i+=1
+    }
+    i
+}
+
+priv fn setting_span(source: str,offset: u64,part: u64) -> (u64,u64) {
+    if part==0 { return (offset,source.find_from("\n",offset) ?? source.len()) }
+    let start=offset
+    let remaining=part
+    while start<source.len() {
+        let end=setting_end(source,start)
+        if end==source.len() || source.byte(end)=='\n' { return (start,end) }
+        if !source[start..end].trim().is_empty() {
+            if remaining<=1 { return (start,if source.byte(end)==';' { end+1 } else { end }) }
+            remaining-=1
+        }
+        start=end+1
+    }
+    (offset,source.len())
+}
+
+priv fn suspect(value: str,reason: str) -> bool {
+    if reason.is_empty() || value.len()>128 { return false }
+    if value.is_empty() || value=="nil" { return true }
+    if reason.contains("Recibido $value.") || reason.contains("recibió $value.") || reason.contains("Recibido $value ms.") { return true }
+    if parameter_number(value) is .Some((n,unit)) && unit.is_empty() {
+        let formatted=number(n)
+        if reason.contains("Recibido $formatted ms.") || reason.contains("Recibido $formatted.") ||
+            reason.contains("recibió $formatted.") || reason.contains("($formatted ms)") { return true }
+    }
+    if reason.contains("finito") {
+        if value=="math.huge" || value=="-math.huge" { return true }
+        let pieces=value.split("/")
+        for i in 1..pieces.len() {
+            if (std.num.parse_f64(pieces[i].trim()) ?? 1.0)==0.0 { return true }
+        }
+    }
+    let scalar=reason.contains("número") || reason.contains("operando") || reason.contains("aritmética")
+    scalar && (value=="false" || value=="true" || value.starts_with("\"") || value.starts_with("'") || value=="{}")
+}
+
+pub fn Effect.settings(f: Effect,expr: str,reason: str="",before: u64=0) -> str {
+    if f.variables.is_empty() || expr.is_empty() { return "" }
+    let names:Map<str,bool>=[]
+    let priority:Map<str,bool>=[]
+    references(mut names,expr)
+    if reason.contains(" ms") && (expr.contains("fx.dur") || expr.contains("shape.movevc")) {
+        references(mut names,f.start)
+        references(mut names,f.stop)
+    }
+    references(mut priority,reason)
+    let parts:Vec<(u64,u64,u64)>=[]
+    let row:u64=1
+    let i:u64=0
+    while i<f.variables.len() && (before==0 || i<before) {
+        let end=setting_end(f.variables,i)
+        if end>i { parts.push((row,i,end)) }
+        while i<=end && i<f.variables.len() {
+            if f.variables.byte(i)=='\n' { row+=1 }
+            i+=1
+        }
+    }
+    let related:Vec<str>=[]
+    let parameters:Vec<str>=[]
+    let limits=reason.contains("mayor") || reason.contains("anterior") || reason.contains("entre ") ||
+        reason.contains("positivo") || reason.contains("rango") || reason.contains("entero") ||
+        reason.contains("negativ") || reason.contains(" ms")
+    let focus:Vec<str>=[]
+    let clues:Vec<str>=[]
+    let n=parts.len()
+    while n>0 {
+        n-=1
+        let (line,a,b)=parts[n]
+        let part=f.variables[a..b].trim()
+        let code=if part.starts_with("local ") { part[6..part.len()].trim() } else { part.clone() }
+        let eq=code.find("=") ?? code.len()
+        if eq==0 || eq==code.len() || eq>128 || eq+1<code.len() && code.byte(eq+1)=='=' { continue }
+        let val=code[eq+1..code.len()].trim()
+        if val.starts_with("function") { continue }
+        for field in code[0..eq].clone().split(",") {
+            let name=field.trim()
+            if !names.contains(name) { continue }
+            let note="\nVariables y funciones · línea $line\n${excerpt(part,112)}"
+            if val.is_empty() && b<f.variables.len() && f.variables.byte(b)=='\n' {
+                note.push("\nLa asignación continúa en la línea siguiente.")
+            }
+            if suspect(val,reason) && clues.len()<4 { clues.push(move note) }
+            else if priority.contains(name) && focus.len()<4 && mentions(reason,name) { focus.push(move note) }
+            else if limits && parameters.len()<4 && parameter_number(val) is .Some((n,_)) && n<=0.0 {
+                parameters.push(move note)
+            } else if related.len()<4 { related.push(move note) }
+            references(mut names,val)
+            break
+        }
+    }
+    if !clues.is_empty() { return std.text.join(clues,"") }
+    if !focus.is_empty() { return std.text.join(focus,"") }
+    if !parameters.is_empty() { return std.text.join(parameters,"") }
+    std.text.join(related,"")
+}
+
+pub fn field_failure(f: Effect,id: u64,line: u64,reason: str,context: bool=true,part: u64=0) -> lua.Error {
+    if id < 12 || id > 31 { return invalid(translated_error(reason)) }
+    let names = ["Inicio","Fin","Función X","Función Y","Dominio inicial","Dominio final",
+        "Centro X","Centro Y","Escala X","Escala Y","Alineación","Capa","Movimiento X",
+        "Movimiento Y","Tiempo","Bucles","Tamaño","Salida","Etiquetas","Variables y funciones"]
+    let label = names[id-12].clone()
+    let source = f.expression(id)
+    let dependency=""
+    let hint = if id==30 && !f.auto4 && reason.starts_with("Se esperaba una etiqueta ASS") &&
+        (source.contains("\"\\") || source.contains("'\\") || source.contains(" \\")) {
+        r#"En Lua usa dos barras dentro de las comillas, por ejemplo "\\bord2". En "Automation Auto-4" escribe \bord2 directamente."#
+    } else { translated_error(reason) }
+    if line > 0 || !source.contains("\n") {
+        let lines = source.split("\n")
+        let n = if line == 0 { 1u64 } else if line > lines.len() { lines.len() } else { line }
+        while n > 1 && lines[n-1].trim().is_empty() { n -= 1 }
+        if n > 0 {
+            if lines.len()>1 || part>1 { label.push(" · línea $n") }
+            let start:u64=0
+            for k in 0..n-1 { start+=lines[k].len()+1 }
+            let (first,last)=if id==31 && line>0 { setting_span(source,start,part) }
+                else { (start,start+lines[n-1].len()) }
+            let body = source[first..last].trim()
+            let end = if id==31 && body.starts_with("assert(") && !hint.is_empty() {
+                if reason.starts_with("attempt to compare") { body.find_from(", \"",7) ?? body.len() }
+                else { body.find_from(hint,7) ?? body.len() }
+            } else { body.len() }
+            if end<body.len() {
+                let related=if first==0 { "" } else { f.settings(body[7..end],hint,first) }
+                if !related.is_empty() { return invalid("${related.trim()}\n$hint") }
+            } else if !body.is_empty() {
+                label.push("\n${excerpt(body)}")
+                if id==31 && first>0 && context { dependency=f.settings(body,hint,first) }
+            }
+        }
+    }
+    label.push("\n$hint")
+    if context && id!=31 { label.push(f.settings(source,hint)) }
+    else { label.push(dependency) }
+    invalid(label)
+}
+
+pub fn syntax_line(message: str) -> u64 {
+    if !message.starts_with("[string]:") { return 1 }
+    let end = message.find_from(":",9) ?? message.len()
+    std.num.parse_u64(message[9..end]) ?? 1
+}
+
+pub fn syntax_reason(message: str) -> str {
+    if message.contains("unfinished string") { return "Falta cerrar una cadena de texto." }
+    if message.contains("unfinished long") { return "Falta cerrar el bloque de texto o comentario." }
+    if message.contains("malformed number") { return "Número mal escrito. Revisa el separador decimal y el sufijo." }
+    if message.contains("too many") || message.contains("limit") { return "La expresión supera los límites del intérprete." }
+    if message.contains("expected") && !message.contains("unexpected") {
+        for key in ["end",")","]","}","then","do",",","="] {
+            if message.contains("'$key'") { return "Falta \"$key\" o está fuera de lugar." }
+        }
+    }
+    "Error de sintaxis. Revisa los operadores, las comillas y los paréntesis."
+}
+
+pub fn compile_failure(f: Effect,source: str,message: str) -> lua.Error {
+    let end = syntax_line(message)
+    let id: u64 = 31
+    let begin: u64 = 2
+    let lines = source.split("\n")
+    for i in 0..lines.len() {
+        if i >= end { break }
+        if lines[i].starts_with("_ke=") {
+            let k = lines[i].find(";") ?? lines[i].len()
+            id = std.num.parse_u64(lines[i][4..k]) ?? id
+            begin = i+1
+        }
+    }
+    let n = if end > begin { end-begin+1 } else { 1u64 }
+    if id==30 && !f.auto4 && f.tags.starts_with("\\") {
+        return field_failure(f,id,n,r#"En Lua escribe las etiquetas como texto, por ejemplo "\\blur2". Para usar \blur2 directamente, elige "Automation Auto-4"."#)
+    }
+    if id==31 && f.variables.contains(";") {
+        let rows=f.variables.split("\n")
+        if n>0 && !rows.is_empty() {
+            let row=if n>rows.len() { rows.len() } else { n }
+            let text=rows[row-1]
+            let a:u64=0
+            let part:u64=0
+            while a<text.len() && part<128 {
+                let b=setting_end(text,a)
+                let item=text[a..b].trim()
+                if !item.is_empty() {
+                    part+=1
+                    if !(try lua.compile(expr(item))).is_ok() {
+                        return field_failure(f,id,row,syntax_reason(message),true,part)
+                    }
+                }
+                a=b+1
+            }
+        }
+    }
+    field_failure(f,id,n,syntax_reason(message))
+}
+
+pub fn check_parameter(f: Effect,id: u64,v: f64) fails { lua.Error } {
+    if !v.is_finite() && f.expression(id).contains("/") {
+        fail field_failure(f,id,0,"Resultado no finito. Comprueba si hay una división entre cero.")
+    }
+    if !v.is_finite() || v.abs()>2147483647.0 {
+        fail field_failure(f,id,0,"Se esperaba un número finito entre -2147483647 y 2147483647.")
+    }
+    if id==22 && (v < 1.0 || v > 9.0 || v != v.floor()) {
+        fail field_failure(f,id,0,"La alineación debe ser un entero del 1 al 9. Recibido ${number(v)}.")
+    }
+    if id==23 && (v < 0.0 || v != v.floor()) {
+        fail field_failure(f,id,0,"La capa debe ser un entero mayor o igual a 0. Recibido ${number(v)}.")
+    }
+    if id==28 && v < 0.0 { fail field_failure(f,id,0,"El tamaño debe ser mayor o igual a 0. Recibido ${number(v)}.") }
+}
+
+priv fn divisor_error(mut vm: lua.Vm,s: str) -> str {
+    let i: u64 = 0
+    let probes: u64 = 0
+    while i<s.len() && probes<20 {
+        let skip=literal_end(s,i)
+        if skip>i { i=skip; continue }
+        let c = s.byte(i)
+        i += 1
+        if c!='/' && c!='%' { continue }
+        while i<s.len() && s.byte(i)<=32 { i += 1 }
+        if i==s.len() { break }
+        let start = i
+        while i<s.len() && (letter(s.byte(i)) || digit(s.byte(i))) { i += 1 }
+        if i==start || i>start+128 { continue }
+        if i<s.len() && (s.byte(i)=='.' || s.byte(i)=='[' || s.byte(i)=='(' || s.byte(i)=='^') { continue }
+        let name = s[start..i].clone()
+        if name=="0" { return "División entre cero. Usa un divisor distinto de 0." }
+        if !letter(s.byte(start)) { continue }
+        probes += 1
+        let value = vm.get_global(name) ?? lua.Value.Nil
+        if value is .Num(n) && n==0.0 { return "División entre cero. Cambia el valor de $name en Variables y funciones." }
+    }
+    ""
+}
+
+priv fn mentions(s: str,key: str) -> bool {
+    let i: u64 = 0
+    while i<s.len() {
+        if !letter(s.byte(i)) { i+=1; continue }
+        let start = i
+        while i<s.len() && (letter(s.byte(i)) || digit(s.byte(i))) { i+=1 }
+        if s[start..i]==key && (start==0 || s.byte(start-1)!='.') { return true }
+    }
+    false
+}
+
+priv fn similar_name(a: str,b: str) -> bool {
+    if a==b { return true }
+    if a.len()<3 || b.len()<3 || a.len()>b.len()+1 || b.len()>a.len()+1 { return false }
+    let i: u64 = 0
+    while i<a.len() && i<b.len() && a.byte(i)==b.byte(i) { i+=1 }
+    if a.len()>b.len() { return a[i+1..a.len()]==b[i..b.len()] }
+    if b.len()>a.len() { return b[i+1..b.len()]==a[i..a.len()] }
+    if a[i+1..a.len()]==b[i+1..b.len()] { return true }
+    i+1<a.len() && a.byte(i)==b.byte(i+1) && b.byte(i)==a.byte(i+1) && a[i+2..a.len()]==b[i+2..b.len()]
+}
+
+priv fn missing_reference(f: Effect,s: str,key: str,failing_row: u64) -> str {
+    if key.is_empty() || key.len()>128 || !letter(key.byte(0)) { return "" }
+    for i in 1..key.len() {
+        if !letter(key.byte(i)) && !digit(key.byte(i)) { return "" }
+    }
+    let here=mentions(s,key)
+    let found=""
+    if !here {
+        let row:u64=0
+        for line in f.variables.split("\n") {
+            row+=1
+            if mentions(line,key) {
+                found="\nVariables y funciones · línea $row\n${excerpt(line.trim())}"
+                break
+            }
+        }
+        if found.is_empty() { return "" }
+    }
+    let target=std.text.ascii_lower_str(key)
+    let candidate=""
+    let sites=variable_sites(f.variables)
+    for i in 0..sites.len() {
+        let site=sites[i]
+        let row=site.row
+        let name=site.name
+        if name==key {
+            if failing_row>0 && row>failing_row {
+                return "\n\"$key\" se define en la línea $row. Asigna su valor antes de usarlo."
+            }
+            return ""
+        }
+        if row==failing_row {
+            let end=if i+1<sites.len() { sites[i+1].eq } else { f.variables.len() }
+            if mentions(f.variables[site.eq+1..end],key) { continue }
+        }
+        let lower=std.text.ascii_lower_str(name)
+        if lower==target {
+            candidate=" En Variables y funciones se escribió \"$name\" en la línea $row. Lua distingue mayúsculas y minúsculas."
+        } else if candidate.is_empty() && similar_name(target,lower) {
+            candidate=" Comprueba si te referías a \"$name\" en Variables y funciones, línea $row."
+        }
+    }
+    "\n\"$key\" no tiene valor (nil).$candidate$found"
+}
+
+pub fn closest_field(name: str,keys: str) -> str {
+    let word = std.text.ascii_lower_str(name)
+    let candidate = ""
+    for key in keys.split(" ") {
+        if key.is_empty() { continue }
+        let ascii = for k in 0..key.len() {
+            if !letter(key.byte(k)) && !digit(key.byte(k)) { break false }
+        } else { true }
+        if !ascii { continue }
+        let lower = std.text.ascii_lower_str(key)
+        if word==lower { candidate=key.clone(); break }
+        if similar_name(word,lower) {
+            if !candidate.is_empty() { candidate="?" }
+            else { candidate=key.clone() }
+        }
+    }
+    if candidate=="?" { return "" }
+    candidate
+}
+
+priv fn member_hint(mut vm: lua.Vm,source: str) -> str {
+    let i: u64 = 0
+    let checked:Map<str,bool>=[]
+    let fallback=""
+    while i<source.len() && checked.len()<64 {
+        if !letter(source.byte(i)) { i+=1; continue }
+        let start = i
+        let last = i
+        while i<source.len() {
+            let c = source.byte(i)
+            if c=='.' && i+1<source.len() && letter(source.byte(i+1)) { last=i+1 }
+            else if !letter(c) && !digit(c) { break }
+            i+=1
+        }
+        if last==start || i-start>192 { continue }
+        let path = source[start..last-1].clone()
+        let name = source[last..i].clone()
+        let field=source[start..i].clone()
+        if checked.contains(field) { continue }
+        checked.insert(move field,true)
+        let fields = vm.call("_ke_members",[lua.Value.from_str(path),lua.Value.from_str(name)]) ?? lua.Value.Nil
+        let keys=fields.to_str() ?? ""
+        if keys.is_empty() { continue }
+        let candidate=closest_field(name,keys)
+        let note=if path.starts_with("var.") { "\nLa variable \"$name\" de $path no tiene valor (nil)." }
+            else if source.trim().ends_with("$path.$name") { "\n\"$path.$name\" no tiene valor (nil)." }
+            else { "" }
+        if !candidate.is_empty() {
+            return "$note\nComprueba si \"$path.$name\" debería ser \"$path.$candidate\"."
+        }
+        if !note.is_empty() { return note }
+        if fallback.is_empty() && (path=="fx" || path=="l" || path=="line" || path=="syl" ||
+            path=="char" || path=="word" || path=="shape" || path=="tag" || path=="text") {
+            fallback="\n\"$path.$name\" no tiene valor (nil)."
+        }
+    }
+    fallback
+}
+
+pub fn Program.failure(mut p: Program,fx: Effect,message: str) -> lua.Error {
+    let nonfinite = message.contains("finito") || message.contains("fuera de rango")
+    let missing = message.contains("nil") || message.contains("no devolvió un valor") || message.starts_with("attempt to call field")
+    if (nonfinite || missing) && p.vm.take() is .Some(vm) {
+        let source = fx.expression(p.field)
+        let lines = source.split("\n")
+        let s = if p.line>0 && p.line<=lines.len() {
+            let start:u64=0
+            for k in 0..p.line-1 { start+=lines[k].len()+1 }
+            let (first,last)=setting_span(source,start,p.part)
+            source[first..last].clone()
+        } else { source.clone() }
+        if nonfinite && !missing {
+            let reason = divisor_error(mut vm,s)
+            if !reason.is_empty() { return field_failure(fx,p.field,p.line,reason,true,p.part) }
+            if (s.contains("/") || s.contains("%")) && message.starts_with("Se esperaba un número finito") {
+                return field_failure(fx,p.field,p.line,"Resultado fuera de rango. Comprueba si hay una división entre cero.",true,p.part)
+            }
+        }
+        if missing {
+            let key = vm.get_global("_ke_missing") ?? lua.Value.Nil
+            let note = missing_reference(fx,s,key.to_str() ?? "",if p.field==31 { p.line } else { 0u64 })
+            if note.is_empty() {
+                let target=if message.starts_with("Falta el argumento \"") { message.split("\"")[1].clone() } else { "" }
+                if target.contains(".") { note=member_hint(mut vm,target) }
+                if note.is_empty() { note=member_hint(mut vm,s) }
+                if note.is_empty() && s.len()<source.len() { note=member_hint(mut vm,source) }
+                if note.is_empty() && p.field!=31 && message.starts_with("attempt to call field '") {
+                    let field=message.split("'")[1]
+                    for row in fx.variables.split("\n") {
+                        if row.contains(".$field") { note=member_hint(mut vm,row); break }
+                    }
+                }
+            }
+            if !note.is_empty() {
+                let named=message.starts_with("attempt to perform arithmetic") || message.starts_with("La referencia de la asignación") ||
+                    message.contains("Falta el argumento \"") || note.starts_with("\nLa variable \"")
+                if named && (note.starts_with("\n\"") || note.starts_with("\nLa variable \"")) {
+                    return field_failure(fx,p.field,p.line,note.trim(),note.starts_with("\nLa variable \""),p.part)
+                }
+                return field_failure(fx,p.field,p.line,"${translated_error(message)}$note",false,p.part)
+            }
+        }
+    }
+    field_failure(fx,p.field,p.line,message,true,p.part)
+}
+
+pub fn expect_number(v: lua.Value,label: str) -> f64 fails { lua.Error } {
+    let n = numeric(v,std.f64.NAN)
+    if !n.is_finite() || n.abs()>2147483647.0 {
+        let kind = if v is .Nil { "nil" } else if v is .Table(_) { "una tabla" } else { excerpt(show_value(v),50) }
+        fail invalid("$label debe ser un número finito entre -2147483647 y 2147483647. Recibido $kind.")
+    }
+    n
+}
+
+pub fn number_list(values: lua.Value,label: str,limit: u64) -> Vec<f64> fails { lua.Error } {
+    if values is .Table(entries) {
+        let n=entries.len()
+        if n>limit { fail invalid("$label admite hasta $limit valores. Se recibieron $n.") }
+        let list: Vec<f64>=[]
+        for i in 0..n { list.push(std.f64.NAN) }
+        for entry in entries {
+            let key=entry.key.as_num() ?? { fail invalid("Usa índices numéricos consecutivos en $label.") }
+            if key<1.0 || key>n.to_f64() || key!=key.floor() {
+                fail invalid("Revisa el índice ${number(key)} en $label. La lista debe empezar en 1 y no puede tener huecos.")
+            }
+            let i=key.to_u64()-1
+            if list[i].is_finite() { fail invalid("Se repite el índice ${i+1} en $label.") }
+            list[i]=expect_number(entry.value,"$label · valor ${i+1}")?
+        }
+        return list
+    }
+    fail invalid("$label requiere una lista de números.")
+}
+
+pub fn numeric_option(a: [lua.Value],index: u64,label: str,limit: u64 = 0) fails { lua.Error } {
+    if index>=a.len() || a[index] is .Nil { return }
+    if limit>0 && a[index] is .Table(values) {
+        if values.is_empty() || values.len()>limit { fail invalid("$label requiere de 1 a $limit números.") }
+        for i in 0..values.len() {
+            let item = at(a[index],i+1) ?? lua.Value.Nil
+            let _ = expect_number(item,"$label · valor ${i+1}")?
+        }
+    } else {
+        let _ = expect_number(a[index],label)?
+    }
+}

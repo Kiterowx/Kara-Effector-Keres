@@ -1,0 +1,175 @@
+namespace kite
+
+@derive(Copy)
+priv struct Crossing {
+    pub x: f64
+    pub delta: i64
+}
+
+priv fn push_pixel(mut values: Vec<lua.Entry>,x: f64,y: f64) fails { lua.Error } {
+    if values.len() >= 131072 { fail invalid("Más de 65 536 píxeles por unidad. Aumenta el espaciado.") }
+    push_val(mut values,.Num(x))
+    push_val(mut values,.Num(y))
+}
+
+pub fn pixels(a: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+    let path = coords(string_arg(a,1))?
+    let outline = string_arg(a,2) == "stroke"
+    numeric_option(a,3,"El paso de los píxeles")?
+    let step = arg(a,3,1.0)
+    if step<=0.0 { fail invalid("El paso de los píxeles debe ser mayor que cero.") }
+    step=step.max(0.5)
+    let every = arg(a,4,1.0).round().max(1.0)
+    let seed = arg(a,5)*65535.0
+    let values: Vec<lua.Entry> = []
+    if outline {
+        for p in flatten(path,step,.Sample)? { push_pixel(mut values,p.x,p.y)? }
+    } else {
+        let line = flatten(path,0.8,.Curves)?
+        let region_box = bounds(line)
+        let ox = arg(a,6)
+        let oy = arg(a,7)
+        let left = (region_box.left+ox).floor()-ox
+        let top = (region_box.top+oy).floor()-oy
+        let rows = bound((region_box.top+region_box.h-top)/step,8192)?
+        let cols = bound((region_box.left+region_box.w-left)/step,65536)?
+        if rows*(line.len()+cols) > 16777216 { fail invalid("El dibujo es demasiado grande para rasterizarlo.") }
+        let coverage: Vec<f64> = []
+        for _i in 0..cols { coverage.push(0.0) }
+        for row in 0..rows {
+            for sub in 0u64..4 {
+                let y = top+(row.to_f64()+(sub.to_f64()+0.5)*0.25)*step
+                let cross: Vec<Crossing> = []
+                let first: u64 = 0
+                for i in 0..line.len() {
+                    let p = line[i]
+                    if p.cmd=="m" { first=i }
+                    let next = if i+1==line.len() || line[i+1].cmd=="m" { first } else { i+1 }
+                    let q = line[next]
+                    if (p.y>y) == (q.y>y) { continue }
+                    let x = between(p.x,q.x,(y-p.y)/(q.y-p.y))
+                    cross.push(Crossing { x:(x-left)/step, delta:if q.y>p.y { 1 } else { -1 } })
+                }
+                cross.sort_by(|a: Crossing,b: Crossing| -> std.Ordering {
+                    if a.x < b.x { .Less } else if a.x > b.x { .Greater } else { .Equal }
+                })
+                let winding: i64 = 0
+                let x1 = 0.0
+                for c in cross {
+                    if winding == 0 { x1 = c.x }
+                    winding += c.delta
+                    if winding != 0 || c.x<=x1 { continue }
+                    let x2 = c.x
+                    let start = x1.floor().max(0.0).to_u64()
+                    let stop = x2.ceil().min(cols.to_f64()).max(0.0).to_u64()
+                    for col in start..stop {
+                        let x = col.to_f64()
+                        coverage[col] += (x2.min(x+1.0)-x1.max(x))*0.25
+                    }
+                }
+            }
+            for col in 0..cols {
+                let opacity = (255.0*coverage[col]).round().min(255.0)
+                if opacity>0.0 && (every==1.0 || jitter(seed+(row*cols+col).to_f64())*every<1.0) {
+                    if values.len() >= 196608 { fail invalid("Más de 65 536 píxeles por unidad. Reduce la escala.") }
+                    push_val(mut values,.Num(left+(col.to_f64()+0.5)*step))
+                    push_val(mut values,.Num(top+(row.to_f64()+0.5)*step))
+                    push_val(mut values,.Num(255.0-opacity))
+                }
+                coverage[col] = 0.0
+            }
+        }
+    }
+    [.Table(move values)]
+}
+
+priv struct Stroke {
+    priv path: str = ""
+    priv vertex: u64 = 0
+    priv total: u64 = 0
+    priv radius: f64
+}
+
+priv fn Stroke.add(mut stroke: Stroke,x: f64,y: f64) fails { lua.Error } {
+    if stroke.path.len()>1048576 || stroke.total>=131072 {
+        fail invalid("El borde supera 1 MiB o 131 072 puntos. Reduce el grosor o el texto.")
+    }
+    let command=if stroke.vertex==0 { "m" } else if stroke.vertex==1 { "l" } else { "" }
+    add_point(mut stroke.path,command,x,y)
+    stroke.total+=1
+    stroke.vertex+=1
+}
+
+priv fn Stroke.join(mut stroke: Stroke,a: Point,p: Point,b: Point) fails { lua.Error } {
+    let u=a.dist(p)
+    let v=p.dist(b)
+    if u==0.0 || v==0.0 { return }
+    let dx=(p.x-a.x)/u
+    let dy=(p.y-a.y)/u
+    let ex=(b.x-p.x)/v
+    let ey=(b.y-p.y)/v
+    let cross=dx*ey-dy*ex
+    let dot=dx*ex+dy*ey
+    let r=stroke.radius
+    let x=p.x+dy*r
+    let y=p.y-dx*r
+    if dot> -0.999999999 && cross<=0.0 {
+        let t=r*cross/(1.0+dot)
+        if -t<=u.min(v) {
+            stroke.add(x+t*dx,y+t*dy)?
+            return
+        }
+    }
+    stroke.add(x,y)?
+    let angle=if dot<0.0 && cross.abs()<0.00000001 { std.f64.PI } else { std.f64.atan2(cross,dot) }
+    let length=angle.abs()*r
+    let steps=bound(length/1.5,131072)?
+    for k in 1..steps {
+        let theta=angle*(1.0-1.5*(steps-k).to_f64()/length)
+        let c=std.f64.cos(theta)
+        let s=std.f64.sin(theta)
+        stroke.add(p.x+r*(dy*c+dx*s),p.y+r*(dy*s-dx*c))?
+    }
+    stroke.add(p.x+ey*r,p.y-ex*r)?
+}
+
+priv fn Stroke.contour(mut stroke: Stroke,points: Vec<Point>) fails { lua.Error } {
+    let n=points.len()
+    if n<2 { return }
+    if points[0].dist(points[n-1])==0.0 { n-=1 }
+    if n<2 { return }
+    if n==2 {
+        stroke.vertex=0
+        stroke.join(points[0],points[1],points[0])?
+        stroke.join(points[1],points[0],points[1])?
+        return
+    }
+    for reverse in [true,false] {
+        stroke.vertex=0
+        for k in 0..n {
+            let i=if reverse { n-1-k } else { k }
+            let prev=if reverse { (i+1)%n } else { (i+n-1)%n }
+            let next=if reverse { (i+n-1)%n } else { (i+1)%n }
+            stroke.join(points[prev],points[i],points[next])?
+        }
+    }
+}
+
+pub fn stroke(a: [lua.Value]) -> str fails { lua.Error } {
+    if a.len()<3 || a[1].to_str().is_none() { fail invalid("El borde necesita un dibujo y un grosor.") }
+    let radius=expect_number(a[2],"El radio del borde")?
+    if radius<0.0 { fail invalid("El grosor del borde no puede ser negativo.") }
+    if radius==0.0 { return "" }
+    let path=subdivide(coords(string_arg(a,1))?,0.0,false,2.0)?
+    let border=Stroke { radius:radius }
+    let points:Vec<Point>=[]
+    for p in path {
+        if p.cmd=="m" && !points.is_empty() {
+            border.contour(points)?
+            points=[]
+        }
+        if points.is_empty() || points[points.len()-1].dist(p)>0.0 { points.push(p.clone()) }
+    }
+    border.contour(points)?
+    move border.path
+}

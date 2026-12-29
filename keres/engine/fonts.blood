@@ -1,0 +1,314 @@
+namespace kite
+
+priv struct FontFile {
+    priv path: str
+    priv name: str
+    priv collection: bool
+    priv indexed: bool = false
+    priv faces: Vec<FaceName> = []
+}
+
+pub struct Fonts {
+    priv files: Vec<FontFile> = []
+    priv opened: Vec<Face> = []
+    priv indexes: Map<str,u64> = []
+    priv lookup: Map<str,u64> = []
+    priv bytes: u64 = 0
+    priv ready: bool = false
+    priv glyphs: Map<str,Glyph> = []
+    priv points: u64 = 0
+}
+
+priv struct Glyph {
+    priv rules: FontMetrics
+    priv font: u64
+    priv id: u64
+    priv points: Vec<Point>
+    priv grid: GlyphGrid
+    priv advance: f64
+}
+
+priv fn Glyph.line_metrics(g: Glyph,l: Line,width: f64) -> LineMetrics {
+    let best=g.rules.windows
+    let reference=1.0-l.descent/l.height
+    let em=if width>0.0 && g.advance>0.0 { l.size*l.sx*g.advance/(100.0*width) } else { 0.0 }
+    let score=1.0
+    for m in [g.rules.windows,g.rules.horizontal,g.rules.typographic] {
+        if m.height<m.ascent || m.ascent<=0.0 { continue }
+        let delta=(reference-m.ascent/m.height).abs()
+        if em>0.0 && (em/m.height-1.0).abs()<0.005 { return m }
+        if delta<score && delta<0.005 { best=m;score=delta }
+    }
+    best
+}
+
+priv fn Fonts.scan(mut fonts: Fonts,root: str,depth: u64) needs { std.sys.Fs } {
+    if depth > 6 || root.is_empty() || fonts.files.len() > 32000 { return }
+    let entries = std.sys.Fs.list(root) ?? []
+    for e in entries {
+        if fonts.files.len() >= 32000 { return }
+        if e.name == "." || e.name == ".." || e.name.is_empty() { continue }
+        let path = std.path.join(root,e.name)
+        if e.kind is .Dir { fonts.scan(path,depth+1) }
+        else if e.kind is .File && e.name.len() > 4 {
+            let name = normalized(e.name)
+            let collection = name.ends_with("ttc") || name.ends_with("otc")
+            if collection || name.ends_with("ttf") || name.ends_with("otf") {
+                let family = name[0..name.len()-3].clone()
+                fonts.files.push(FontFile { path: move path, name: move family, collection: collection })
+            }
+        }
+    }
+}
+
+priv fn Fonts.discover(mut fonts: Fonts) needs { std.sys.Fs, std.sys.Env } {
+    let home = std.os.env("HOME") ?? ""
+    let win = std.os.env("WINDIR") ?? ""
+    let app = std.os.env("LOCALAPPDATA") ?? ""
+    if !win.is_empty() { fonts.scan(std.path.join(win,"Fonts"),0) }
+    if !app.is_empty() { fonts.scan(std.path.join(app,"Microsoft/Windows/Fonts"),0) }
+    if !home.is_empty() {
+        fonts.scan("$home/.fonts",0)
+        fonts.scan("$home/.local/share/fonts",0)
+        fonts.scan("$home/Library/Fonts",0)
+    }
+    for dir in ["/Library/Fonts","/System/Library/Fonts","/usr/local/share/fonts","/usr/share/fonts"] {
+        fonts.scan(dir,0)
+    }
+}
+
+priv fn read_face(path: str,offset: u64,room: u64) -> Option<Face> needs { std.sys.Fs } {
+    let cap: u64 = if room<67108864 { room } else { 67108864 }
+    let bytes = std.sys.Fs.read_regular_bounded(path,cap) ?? { return .None }
+    face(std.bytes.Bytes.into_vec(move bytes),offset)
+}
+
+priv fn family_alias(family: str) -> str {
+    match family {
+        "notosansjp" | "notosanscjkjp" | "notosanscjksc" | "notosanscjktc" |
+        "notosanscjkhk" | "notosanscjkkr" => "notosanscjk",
+        "notoserifjp" | "notoserifcjkjp" | "notoserifcjksc" | "notoserifcjktc" |
+        "notoserifcjkhk" | "notoserifcjkkr" => "notoserifcjk",
+        "timesnewroman" => "times",
+        "couriernew" => "cour",
+        "microsoftyahei" => "msyh",
+        "microsoftjhenghei" => "msjh",
+        "meiryoui" => "meiryo",
+        "msgothic" | "mspgothic" => "msgothic",
+        "yugothic" => "yugoth",
+        _ => family.clone(),
+    }
+}
+
+priv fn score(file: str,family: str,bold: bool,italic: bool) -> u64 {
+    if file == family { return if bold || italic { 5 } else { 30 } }
+    if !file.starts_with(family) { return 0 }
+    let tail = file[family.len()..file.len()].clone()
+    let has_bold = tail.contains("bold") || tail == "bd" || tail == "b" || tail == "bi" || tail == "bdit"
+    let slant = tail.contains("italic") || tail.contains("oblique") || tail == "i" || tail == "bi" || tail == "it"
+    let n: u64 = 1
+    if has_bold == bold { n += 6 }
+    if slant == italic { n += 5 }
+    if tail == "regular" || tail == "normal" || tail == "r" || tail == "roman" { n += 3 }
+    if tail == "bold" || tail == "italic" || tail == "bolditalic" || tail == "oblique" ||
+        tail == "boldoblique" || tail == "bi" || tail == "bd" || tail == "i" { n += 2 }
+    n
+}
+
+priv fn Fonts.choose(mut fonts: Fonts,family: str,l: Typeface) -> (str,u64) needs { std.sys.Fs } {
+    let file = family_alias(family)
+    let best: u64 = 0
+    let path = ""
+    let many = false
+    for f in fonts.files {
+        let n = score(f.name,file,l.weight>=600,l.italic)
+        if n > best { best=n; path=f.path.clone(); many=f.collection }
+    }
+    if (l.weight==400 || l.weight==700) && best>=14 && !many { return (move path,0) }
+    let offset: u64 = 0
+    for f in mut fonts.files {
+        if many && score(f.name,file,l.weight>=600,l.italic)==0 { continue }
+        if !f.indexed {
+            f.faces = font_names(f.path)
+            f.indexed = true
+        }
+        for k in 0..f.faces.len() {
+            let face = f.faces[k]
+            let rank = face.rank(family,l)
+            if rank > best {
+                path = f.path.clone()
+                offset = face.offset
+                best = rank
+            }
+            if rank == 2100 { return (move path,offset) }
+        }
+    }
+    (move path,offset)
+}
+
+priv fn Fonts.load(mut fonts: Fonts,family: str,l: Typeface) -> u64 needs { std.sys.Fs } {
+    let key = "$family-${l.weight}-${l.italic}"
+    if fonts.lookup.get_cloned(key) is .Some(i) { return i }
+    let (path,offset) = fonts.choose(family,l)
+    let file = "$path:$offset"
+    let index: u64 = 0
+    if !path.is_empty() {
+        if fonts.indexes.get_cloned(file) is .Some(i) { index=i }
+        else {
+            if fonts.bytes>67108864 {
+                let size = (std.sys.Fs.stat(path) ?? { return 0 }).len
+                if size<=67108864 && fonts.bytes+size>134217728 {
+                    fonts.glyphs = []
+                    fonts.points = 0
+                    fonts.indexes = []
+                    fonts.lookup = []
+                    fonts.opened = []
+                    fonts.bytes = 0
+                }
+            }
+            if read_face(path,offset,134217728-fonts.bytes) is .Some(f) {
+                fonts.bytes += f.data.len()
+                fonts.opened.push(move f)
+                index = fonts.opened.len()
+            }
+            fonts.indexes.insert(move file,index)
+        }
+    }
+    fonts.lookup.insert(key.clone(),index)
+    index
+}
+
+priv fn Fonts.locate(mut fonts: Fonts, families: [str], l: Typeface, code: u32, letter: str) -> str needs { std.sys.Fs } fails { lua.Error } {
+    let key = "${families[0]}-${l.weight}-${l.italic}-$letter"
+    if fonts.glyphs.contains(key) { return key }
+    for name in families {
+        if name.is_empty() { continue }
+        let font = fonts.load(name,l)
+        if font == 0 { continue }
+        let face = fonts.opened[font-1]
+        let id = face.lookup(code)
+        if id == 0 { continue }
+        let (path,hints) = face.glyph(id)?
+        if fonts.points + path.len() > 524288 || fonts.glyphs.len() >= 32768 {
+            fonts.glyphs = []
+            fonts.points = 0
+        }
+        fonts.points += path.len()
+        let glyph = Glyph { rules:face.rules,font:font,id:id, grid: glyph_grid(face,code,path,move hints), points: move path, advance: face.advance(id) }
+        fonts.glyphs.insert(key.clone(),move glyph)
+        return key
+    }
+    fail invalid("No hay contorno para «$letter» en ${l.font} ni en las fuentes de sustitución.")
+}
+
+pub fn Fonts.outline(mut fonts: Fonts,l: Line,d: Layout,text: str,measure: bool) -> Vec<lua.Value> needs { std.sys.Fs, std.sys.Env } fails { lua.Error } {
+    if text.len()>131072 { fail invalid("Texto demasiado largo para generar contornos.") }
+    if !fonts.ready {
+        fonts.discover()
+        fonts.ready=true
+    }
+    let style=typeface(l)
+    let order=[normalized(l.font),"arial","liberationsans","dejavusans","notosans","notosanscjk","notoserifcjk",
+        "meiryo","msgothic","msyh","simsun","hiraginosans","yugoth","unifont"]
+    let line=text.replace("\\N","\n").replace("\\n","\n").replace("\\h"," ")
+    let i:u64=0
+    let skip:u64=0
+    let x:f64=0.0
+    let y:f64=0.0
+    let offset:f64=0.0
+    let width:f64=0.0
+    let height:f64=0.0
+    let result=""
+    let previous=""
+    let last_face:u64=0
+    let last_id:u64=0
+    let custom=false
+    let rules=Rules {}
+    let gap=l.spacing*l.tracking_scale
+    let base=if l.sy>0.0 { l.height/l.sy } else { l.size/100.0 }
+    for code in line.chars() {
+        let begin=i
+        i+=std.text.scalar_len(line.byte(i))
+        if begin<skip { continue }
+        if code=='{' && (try line.find_from("}",i)) is .Ok(end) {
+            rules.flush(mut result)
+            style.override(l,line[i..end].clone())?
+            order[0]=normalized(style.font)
+            skip=end+1
+            previous=""
+            last_face=0
+            continue
+        }
+        if code=='\n' {
+            rules.flush(mut result)
+            width=width.max(x)
+            x=0.0
+            offset=0.0
+            y+=if height>0.0 { height } else { l.height }
+            height=0.0
+            previous=""
+            last_face=0
+            continue
+        }
+        let letter=line[begin..i].clone()
+        let original=style.font==l.font && (style.weight>=600)==l.bold && style.italic==l.italic
+        let ratio=style.size/l.size
+        let factor=if l.sx>0.0 { ratio*style.sx/l.sx } else { 1.0 }
+        let pixels=base*style.sy*ratio
+        height=height.max(pixels)
+        if original && d.kerning.len()>0 && l.spacing==0.0 && style.spacing==0.0 {
+            if !previous.is_empty() { x+=factor*(d.kerning.get_cloned("$previous$letter") ?? 0.0) }
+            previous=letter.clone()
+        }
+        if code==0x200d || code==0x200b || code>=0xfe00 && code<=0xfe0f { continue }
+        let measured=if original { d.advances.get_cloned(letter) ?? 0.0 } else { 0.0 }
+        let tracking=style.spacing*l.tracking_scale*if l.sx>0.0 { style.sx/l.sx } else { 1.0 }
+        let span=(measured-gap)*factor+tracking
+        if code=='\t' || measured>0.0 && style.spacing==0.0 && letter.trim().is_empty() && !style.underline && !style.strikeout {
+            last_face=0
+            x+=span
+            continue
+        }
+        let key=try { fonts.locate(order,style,code,letter)? } catch {
+            lua.Error { kind,message } => {
+                if !measure { fail lua.Error { kind:kind,message:message } }
+                x+=style.size*style.sx/200.0+tracking
+                last_face=0
+                continue
+            },
+        }
+        let .Some(g)=fonts.glyphs.get_view(key) else { fail invalid("No se encontró el glifo.") }
+        let metrics=g.grid.metrics(g.line_metrics(l,measured-gap),g.rules.em,style.size)
+        let sx=if measured>gap && g.advance>0.0 { factor*(measured-gap)/g.advance }
+            else { style.size*style.sx/(100.0*metrics.height) }
+        if last_face==g.font && (custom || measured==0.0 || l.spacing!=0.0 || style.spacing!=0.0) {
+            let kern=fonts.opened[g.font-1].pair_delta(last_id,g.id)*sx
+            if style.spacing==0.0 { x+=kern } else { offset+=kern }
+        }
+        last_face=g.font
+        last_id=g.id
+        custom=measured==0.0
+        let advance=if measured>0.0 { span } else { g.advance*sx+tracking }
+        if !measure && pixels>0.0 && sx>0.0 {
+            let sy=pixels/metrics.height
+            let baseline=y+metrics.ascent*sy
+            g.grid.trace(mut result,g.points,x+offset,baseline,sx,sy,pixels,metrics.height)
+            if style.underline || style.strikeout {
+                let ink=bounds(g.points)
+                ink.left*=sx
+                ink.w*=sx
+                rules.extend(style,g.rules,x+offset,advance-tracking,baseline,sy,ink)
+            }
+            if result.len()>2097152 { fail invalid("El dibujo de texto supera 2 MiB.") }
+        }
+        if !measure && style.spacing!=0.0 {
+            offset+=style.spacing*g.rules.em*style.sx/(100.0*metrics.height)-tracking
+        }
+        x+=advance
+    }
+    rules.flush(mut result)
+    width=width.max(x)
+    height=y+if height>0.0 { height } else { l.height }
+    if measure { return [.Num(width),.Num(height)] }
+    [lua.Value.from_str(result),.Num(width),.Num(height)]
+}

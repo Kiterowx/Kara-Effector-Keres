@@ -1,0 +1,345 @@
+namespace kite
+
+@derive(Copy)
+pub struct RandomRange {
+    pub paired: bool = false
+    pub signed: bool = false
+    pub multiplier: f64 = 1.0
+    pub factor: f64 = 1.0
+}
+
+pub fn random_unit(mut rng: std.rand.Rng) -> f64 {
+    rng.unit()
+}
+
+pub fn RandomRange.draw(spec: RandomRange,mut rng: std.rand.Rng,a: f64,b: f64=0.0) -> f64 {
+    let x=a*spec.multiplier
+    let y=b*spec.multiplier
+    if !x.is_finite() || !y.is_finite() || x.abs()>2147483647.0 || y.abs()>2147483647.0 || (x-y).abs()>2147483647.0 { return std.f64.NAN }
+    let value=0.0
+    if spec.paired {
+        let count=((x-y).abs()+0.5).floor()+1.0
+        value=(x.min(y)+(random_unit(mut rng)*count).floor()).min(x.max(y))
+    } else if x!=0.0 {
+        let upper=(x+0.5).floor()
+        value=upper.min(1.0)+(random_unit(mut rng)*((upper-1.0).abs()+1.0)).floor()
+    }
+    if spec.signed && random_unit(mut rng)<0.5 { value= -value }
+    value*spec.factor
+}
+
+@derive(Copy)
+priv enum Op {
+    Number(f64), Slot(u64), Random(RandomRange), PolarX, PolarY, Add, Subtract, Multiply, Divide, Minimum, Maximum, Negate, Choose,
+    X, Y, Left, Right, Top, Bottom, Center, Middle, Width, Height, Index, Count,
+    Start, Stop, Duration, LineStart, LineStop, LineDuration, LineLayer, EventStart, EventDuration,
+    Iteration, Progress
+}
+
+pub struct Arithmetic {
+    priv terms: Vec<Op>
+}
+
+priv struct Reader {
+    priv s: str
+    priv unit: str
+    priv pos: u64 = 0
+    priv ratio: f64 = 1.0
+    priv frame: f64 = 1.0
+    priv constants: Map<str,f64> = []
+    priv slots: Map<str,u64> = []
+    priv size: Option<Box> = .None
+    priv terms: Vec<Op> = []
+}
+
+priv fn Reader.space(mut r: Reader) {
+    while r.pos < r.s.len() && r.s.byte(r.pos) <= 32 { r.pos += 1 }
+}
+
+priv fn Reader.token(mut r: Reader,s: str) -> bool {
+    r.space()
+    if !r.s[r.pos..r.s.len()].starts_with(s) { return false }
+    if s=="and" || s=="or" {
+        let next=r.pos+s.len()
+        if r.pos>0 && (letter(r.s.byte(r.pos-1)) || digit(r.s.byte(r.pos-1)) || r.s.byte(r.pos-1)=='.') { return false }
+        if next<r.s.len() && (letter(r.s.byte(next)) || digit(r.s.byte(next))) { return false }
+    }
+    r.pos += s.len()
+    true
+}
+
+priv fn Reader.name(mut r: Reader,key: str) -> bool {
+    if r.slots.get_cloned(key) is .Some(i) {
+        r.terms.push(.Slot(i))
+        return true
+    }
+    if r.constants.get_cloned(key) is .Some(n) {
+        r.terms.push(.Number(n))
+        return true
+    }
+    let op: Op = match key {
+        "fx.pos_x" => .X,
+        "fx.pos_y" => .Y,
+        "l.layer" | "line.layer" => .LineLayer,
+        "l.start_time" | "line.start_time" => .LineStart,
+        "l.end_time" | "line.end_time" => .LineStop,
+        "l.dur" | "line.dur" | "l.duration" | "line.duration" => .LineDuration,
+        "fx.start_time" => .EventStart,
+        "fx.dur" => .EventDuration,
+        "j" => .Iteration,
+        "module" => .Progress,
+        _ => {
+            if !key.starts_with("${r.unit}.") { return false }
+            let suffix = key[r.unit.len()+1..key.len()]
+            if r.unit == "line" && (suffix == "i" || suffix == "n") { return false }
+            match suffix {
+                "left" => .Left, "right" => .Right, "center" => .Center,
+                "top" => .Top, "bottom" => .Bottom, "middle" => .Middle,
+                "width" => .Width, "height" => .Height, "i" => .Index, "n" => .Count,
+                "start_time" => .Start, "end_time" => .Stop, "dur" | "duration" => .Duration,
+                _ => return false,
+            }
+        },
+    }
+    r.terms.push(op)
+    true
+}
+
+priv fn Reader.atom(mut r: Reader,depth: u64) -> bool {
+    if depth > 20 { return false }
+    if r.token("(") { return r.sum(depth+1) && r.token(")") }
+    if r.size.is_some() && r.token("+") { return r.atom(depth+1) }
+    if r.token("-") {
+        if !r.atom(depth+1) { return false }
+        if r.size.is_some() {
+            let n=r.terms.len()-1
+            if r.terms[n] is .Number(x) { r.terms[n]=.Number(-x) }
+        } else { r.terms.push(.Negate) }
+        return true
+    }
+    let start = r.pos
+    if start >= r.s.len() { return false }
+    let c = r.s.byte(start)
+    if digit(c) || c == '.' {
+        while r.pos < r.s.len() && (digit(r.s.byte(r.pos)) || r.s.byte(r.pos) == '.') { r.pos += 1 }
+        let value = std.num.parse_f64(r.s[start..r.pos]) ?? { return false }
+        if r.size is .Some(b) {
+            if r.token("x") { value*=b.w } else if r.token("y") { value*=b.h }
+        } else if r.pos < r.s.len() && r.s.byte(r.pos) == 'r' { value *= r.ratio; r.pos += 1 }
+        else if r.pos < r.s.len() && r.s.byte(r.pos) == 'f' { value *= r.frame; r.pos += 1 }
+        if !value.is_finite() { return false }
+        r.terms.push(.Number(value))
+        return true
+    }
+    if r.size is .Some(b) {
+        if c!='x' && c!='y' { return false }
+        r.terms.push(.Number(if c=='x' { b.w } else { b.h }))
+        r.pos+=1
+        return true
+    }
+    if !letter(c) { return false }
+    while r.pos < r.s.len() && (letter(r.s.byte(r.pos)) || digit(r.s.byte(r.pos)) || r.s.byte(r.pos) == '.') { r.pos += 1 }
+    let key = r.s[start..r.pos].clone()
+    if key=="R" || key=="Rs" || key=="Rr" || key=="Rrs" {
+        if r.s.contains("==") || !r.token("(") || !r.sum(depth+1) { return false }
+        let paired=r.token(",")
+        if paired && !r.sum(depth+1) { return false }
+        if !r.token(")") { return false }
+        r.terms.push(.Random(RandomRange { paired:paired,signed:key.ends_with("s"),
+            multiplier:if key=="Rr" { r.ratio } else { 1.0 },factor:if key=="Rrs" { r.ratio } else { 1.0 } }))
+    } else if key=="math.polar" {
+        if !r.token("(") || !r.sum(depth+1) || !r.token(",") || !r.sum(depth+1) || !r.token(",") { return false }
+        if r.token("\"x\"") || r.token("'x'") { r.terms.push(.PolarX) }
+        else if r.token("\"y\"") || r.token("'y'") { r.terms.push(.PolarY) }
+        else { return false }
+        if !r.token(")") { return false }
+    } else if key == "math.max" || key == "math.min" {
+        if !r.token("(") || !r.sum(depth+1) || !r.token(",") || !r.sum(depth+1) || !r.token(")") { return false }
+        r.terms.push(if key == "math.max" { .Maximum } else { .Minimum })
+    } else if key == "j" && r.token("==") {
+        if start > 0 && !r.s[0..start].trim().ends_with("(") && !r.s[0..start].trim().ends_with(",") { return false }
+        if !r.sum(depth+1) || !r.token("and") || !r.sum(depth+1) ||
+            !r.token("or") || !r.sum(depth+1) { return false }
+        r.terms.push(.Choose)
+    } else { return r.name(key) }
+    true
+}
+
+priv fn Reader.apply(mut r: Reader,op: Op) -> bool {
+    if r.size.is_none() {
+        r.terms.push(op)
+        return true
+    }
+    let right=r.terms.pop() ?? { return false }
+    let left=r.terms.pop() ?? { return false }
+    if left is .Number(a) && right is .Number(b) {
+        let x = match op {
+            .Add => a+b, .Subtract => a-b, .Multiply => a*b, .Divide => a/b,
+            _ => return false,
+        }
+        if !x.is_finite() { return false }
+        r.terms.push(.Number(x))
+        return true
+    }
+    false
+}
+
+priv fn Reader.product(mut r: Reader,depth: u64) -> bool {
+    if !r.atom(depth) { return false }
+    loop {
+        let op: Op = if r.token("*") { .Multiply } else if r.token("/") { .Divide } else { return true }
+        if !r.atom(depth) { return false }
+        if !r.apply(op) { return false }
+    }
+}
+
+priv fn Reader.sum(mut r: Reader,depth: u64) -> bool {
+    if !r.product(depth) { return false }
+    loop {
+        let op: Op = if r.token("+") { .Add } else if r.token("-") { .Subtract } else { return true }
+        if !r.product(depth) { return false }
+        if !r.apply(op) { return false }
+    }
+}
+
+pub fn relative(s: str,b: Box) -> Option<f64> {
+    if s.len()>512 { return .None }
+    let r=Reader { s:s.clone(),unit:"",size:.Some(b) }
+    if !r.sum(0) || r.pos!=r.s.len() || r.terms.len()!=1 { return .None }
+    if r.terms[0] is .Number(x) { return .Some(x) }
+    .None
+}
+
+pub fn arithmetic(s: str,unit: str,job: Job,constants: Map<str,f64>=[],slots: Map<str,u64>=[]) -> Option<Arithmetic> {
+    if s.len()>512 || s.contains("--") { return .None }
+    let r = Reader { s:s.clone(), unit:unit.clone(),ratio:job.width/1280.0,frame:job.frame,constants:constants.clone(),slots:slots.clone() }
+    if !r.sum(0) || r.pos != r.s.len() || r.terms.len() > 64 { return .None }
+    .Some(Arithmetic { terms: move r.terms })
+}
+
+pub fn Arithmetic.value(a: Arithmetic,l: Line,u: Unit,e: Event,j: u64,m: f64,mut rng: std.rand.Rng,values: [f64]=[]) -> f64 {
+    let stack: [f64;64] = [0.0;64]
+    let n: u64 = 0
+    for op in a.terms {
+        let val = match op {
+            .Number(x) => x,
+            .Slot(i) => values[i],
+            .PolarX => { n-=2; projection(stack[n],stack[n+1],true) },
+            .PolarY => { n-=2; projection(stack[n],stack[n+1],false) },
+            .Random(spec) => {
+                if spec.paired { n-=2; spec.draw(mut rng,stack[n],stack[n+1]) }
+                else { n-=1; spec.draw(mut rng,stack[n]) }
+            },
+            .Add => { n-=2; stack[n]+stack[n+1] },
+            .Subtract => { n-=2; stack[n]-stack[n+1] },
+            .Multiply => { n-=2; stack[n]*stack[n+1] },
+            .Divide => { n-=2; stack[n]/stack[n+1] },
+            .Minimum => { n-=2; if stack[n+1]<stack[n] { stack[n+1] } else { stack[n] } },
+            .Maximum => { n-=2; if stack[n+1]>stack[n] { stack[n+1] } else { stack[n] } },
+            .Negate => { n-=1; -stack[n] },
+            .Choose => { n-=3; if j.to_f64() == stack[n] { stack[n+1] } else { stack[n+2] } },
+            .X => e.x, .Y => e.y, .Left => u.left, .Right => u.left+u.width,
+            .Top => u.top, .Bottom => u.top+u.height, .Center => u.cx(), .Middle => u.cy(),
+            .Width => u.width, .Height => u.height, .Index => u.i.to_f64(), .Count => u.n.to_f64(),
+            .Start => u.start, .Stop => u.stop, .Duration => u.dur(),
+            .LineStart => l.start.to_f64(), .LineStop => l.stop.to_f64(),
+            .LineDuration => (l.stop-l.start).to_f64(), .LineLayer => l.layer.to_f64(),
+            .EventStart => e.start, .EventDuration => e.stop-e.start, .Iteration => j.to_f64(), .Progress => m,
+        }
+        stack[n] = val
+        n+=1
+    }
+    stack[0]
+}
+
+pub struct Assignment {
+    pub key: str
+    pub expression: str
+    pub row: u64
+    pub part: u64
+}
+
+priv fn local_parameter(key: str) -> bool {
+    match key {
+        "and" | "break" | "do" | "else" | "elseif" | "end" | "false" | "for" | "function" |
+        "if" | "in" | "local" | "nil" | "not" | "or" | "repeat" | "return" | "then" | "true" |
+        "until" | "while" | "j" | "J" | "maxj" | "maxJ" | "module" | "fxgroup" | "random_mode" |
+        "oscill_default" | "oscill_random" | "random_loop" | "syl" | "word" | "line" | "l" | "char" |
+        "fx" | "var" | "shape" | "text" | "math" | "tag" | "ratio" | "R" | "Rs" | "Rr" | "Rrs" |
+        "unit" | "x" | "y" | "s" | "i" | "frame_dur" | "xres" | "yres" => false,
+        _ => !key.starts_with("val_"),
+    }
+}
+
+pub fn assignment_list(source: str) -> Option<Vec<Assignment>> {
+    let result:Vec<Assignment>=[]
+    if source.is_empty() { return .Some(move result) }
+    let row:u64=0
+    for line in source.split("\n") {
+        row+=1
+        let index:u64=0
+        for part in line.split(";") {
+            if part.trim().is_empty() { continue }
+            index+=1
+            if result.len()>=16 { return .None }
+            let pair=part.split("=")
+            if pair.len()!=2 { return .None }
+            let key=pair[0].trim()
+            if key.is_empty() || !letter(key.byte(0)) || key.starts_with("_") || !local_parameter(key) { return .None }
+            for i in 1..key.len() {
+                if !letter(key.byte(i)) && !digit(key.byte(i)) { return .None }
+            }
+            for other in result { if other.key==key { return .None } }
+            let code=pair[1].trim()
+            if code.is_empty() || code.contains("--") { return .None }
+            result.push(Assignment { key:key.clone(),expression:code.clone(),row:row,part:index })
+        }
+    }
+    .Some(move result)
+}
+
+pub struct LoopValue {
+    pub name: str
+    pub code: Arithmetic
+    pub row: u64
+    pub part: u64
+}
+
+pub struct Parameters {
+    pub constants: Map<str,f64> = []
+    pub literals: Map<str,str> = []
+    pub slots: Map<str,u64> = []
+    pub expressions: Vec<LoopValue> = []
+}
+
+pub fn parameters(fx: Effect,unit: str,job: Job,pixel: bool,constants: Map<str,f64>) -> Option<Parameters> {
+    let result=Parameters { constants:constants.clone() }
+    let items=assignment_list(fx.variables) ?? { return .None }
+    for item in items {
+        let key=item.key
+        let text=item.expression
+        if pixel && (key=="sample" || key=="delay") {
+            if text.len()>16 { return .None }
+            for i in 0..text.len() {
+                if !digit(text.byte(i)) && text.byte(i)!='.' { return .None }
+            }
+            let n=std.num.parse_f64(text) ?? { return .None }
+            if !n.is_finite() || n>2147483647.0 { return .None }
+            result.literals.insert(key.clone(),text.clone())
+        } else {
+            let name="var.loop.$key"
+            if !fx.move_x.contains(name) && !fx.move_y.contains(name) {
+                let (value,suffix)=parameter_number(text) ?? { return .None }
+                let factor=match suffix { "r" => job.width/1280.0, "f" => job.frame, _ => 1.0 }
+                if (value*factor).abs()>2147483647.0 { return .None }
+                result.constants.insert(key.clone(),value*factor)
+                continue
+            }
+            if text.contains("fx.") || text.contains("/") { return .None }
+            let code=arithmetic(text,unit,job) ?? { return .None }
+            result.slots.insert(name,result.expressions.len())
+            result.expressions.push(LoopValue { name:key.clone(),code:move code,row:item.row,part:item.part })
+        }
+    }
+    .Some(move result)
+}

@@ -1,0 +1,298 @@
+namespace kite
+
+priv fn random_step(low: f64,high: f64,seed: f64) -> f64 {
+    stepped(low,high,1.0,seed)
+}
+
+pub fn trajectory(key: str,a: [lua.Value]) -> str fails { lua.Error } {
+    for i in 1u64..4 { numeric_option(a,i,"El argumento $i de shape.$key")? }
+    let path = "m 0 0 "
+    let x = arg(a,1)
+    let y = arg(a,2)
+    let z = arg(a,3)
+    let seed = arg(a,4)*98765.0
+    if key=="Ltrajectory" {
+        if y<=0.0 { fail invalid("La longitud de cada tramo de shape.Ltrajectory debe ser positiva.") }
+        let segments = bound((x/y).round().max(1.0),2048)?
+        let px = 0.0
+        let dx = random_step(-0.6*y,0.6*y,seed)
+        let dy = random_step(0.7*z,z,seed+1.0)*(if jitter(seed+2.0)<0.5 { -1.0 } else { 1.0 })
+        for _i in 0..segments {
+            add_point(mut path,"b",px+dx,dy)
+            px+=y
+            seed+=4.0
+            let py = random_step(-z/4.0,z/4.0,seed-1.0)
+            dx = random_step(-0.6*y,0.6*y,seed)
+            dy = random_step(0.7*z,z,seed+1.0)*(if jitter(seed+2.0)<0.5 { -1.0 } else { 1.0 })
+            add_point(mut path,"",px-dx,2.0*py-dy)
+            add_point(mut path,"",px,py)
+        }
+    } else if key=="Strajectory" {
+        let angle = random_step(1.0,36.0,seed)*10.0
+        let count = bound(x,8192)?
+        for _i in 0..count {
+            seed+=2.0
+            angle+=random_step(110.0,250.0,seed)
+            let p = polar(angle,random_step(0.7*y,y,seed+1.0))
+            add_point(mut path,"l",p.x,p.y)
+        }
+    } else {
+        let angle = random_step(1.0,17.0,seed)*17.0-180.0
+        let count = (bound(x,2048)?+1)*3
+        let px = 0.0
+        let py = 0.0
+        for i in 0..count {
+            seed+=3.0
+            let drift = random_step(-10.0,10.0,seed+1.0)*5.0
+            if i%3==1 {
+                angle+=(if jitter(seed+2.0)<0.5 { -90.0 } else { 90.0 })+drift
+            } else if i%3==2 {
+                angle+=(if i%2==0 { -90.0 } else { 90.0 })-drift
+            }
+            let p = polar(angle,random_step(y,z,seed))
+            px+=p.x
+            py+=p.y
+            add_point(mut path,if i%3==0 { "b" } else { "" },px,py)
+        }
+    }
+    path
+}
+
+pub fn bend(a: [lua.Value]) -> str fails { lua.Error } {
+    for i in 3u64..7 { numeric_option(a,i,"El argumento $i del ajuste a la curva")? }
+    let step = arg(a,3,2.0).abs()
+    let source = coords(string_arg(a,1))?
+    let text = if step==0.0 { source.clone() } else { subdivide(source,step)? }
+    let path_points = coords(string_arg(a,2))?
+    let guide = subdivide(path_points,0.0,true)?
+    let width = length(guide)
+    if text.is_empty() { return "" }
+    if width<=0.0 { fail invalid("La trayectoria necesita al menos dos puntos distintos.") }
+    let b = bounds(text)
+    if b.w<=0.0 { fail invalid("La figura que se ajusta a la trayectoria no tiene ancho.") }
+    let mode = arg(a,4,1.0)
+    if mode!=mode.floor() || mode<1.0 || mode>4.0 { fail invalid("Usa un modo del 1 al 4 para ajustar la figura a la curva.") }
+    let advance = arg(a,6,b.w)
+    let metric = measured_length(path_points)?.max(0.001)
+    let ratio = (advance/metric*1000.0).round()/1000.0
+    let offset = (arg(a,5)/metric*1000.0).round()/1000.0
+    let factor = if mode==3.0 { 1.0 } else if mode==2.0 { 0.0 } else { 0.5 }
+    let stretch = mode==4.0 || advance>metric
+    let dx = if stretch { 0.0 } else { width*(factor*(1.0-ratio)+(if mode==3.0 { -offset } else { offset })) }
+    let sx = width/b.w*if stretch { 1.0 } else { ratio }
+    let path = ""
+    let distances: Vec<f64> = [0.0]
+    for i in 1u64..guide.len() {
+        let delta = if guide[i].cmd == "m" { 0.0 } else { guide[i-1].dist(guide[i]) }
+        distances.push(distances[i-1]+delta)
+    }
+    for p in text {
+        let d = (dx+(p.x-b.left)*sx).max(0.0).min(width)
+        let lo: u64 = 0
+        let hi = guide.len()-1
+        while hi-lo > 1 {
+            let mid = (lo+hi)/2
+            if distances[mid] <= d { lo=mid } else { hi=mid }
+        }
+        let length = (distances[hi]-distances[lo]).max(0.000001)
+        let rx = (guide[hi].x-guide[lo].x)/length
+        let ry = (guide[hi].y-guide[lo].y)/length
+        let along = d-distances[lo]
+        let normal = p.y-(b.top+b.h)
+        add_point(mut path,p.cmd,guide[lo].x+along*rx-normal*ry,guide[lo].y+along*ry+normal*rx)
+    }
+    path
+}
+
+pub fn to_bezier(data: Vec<Point>) -> str {
+    let path = ""
+    let linear = false
+    for i in 0..data.len() {
+        let q = data[i]
+        if !q.cmd.is_empty() { linear = q.cmd == "l" }
+        if linear && i>0 {
+            let p = data[i-1]
+            add_point(mut path,"b",(2.0*p.x+q.x)/3.0,(2.0*p.y+q.y)/3.0)
+            add_point(mut path,"",(p.x+2.0*q.x)/3.0,(p.y+2.0*q.y)/3.0)
+            add_point(mut path,"",q.x,q.y)
+        } else { add_point(mut path,q.cmd,q.x,q.y) }
+    }
+    path
+}
+
+pub fn resolve_drawing(s: str,ratio: f64) -> str {
+    if !s.starts_with("m ") || !s.contains("r") || s.contains("{") { return s.clone() }
+    let result = ""
+    for item in s.split(" ") {
+        if item.ends_with("r") {
+            let v = std.num.parse_f64(item[0..item.len()-1]) ?? { return s.clone() }
+            result.push(number(v*ratio))
+        } else { result.push(item) }
+        result.push(" ")
+    }
+    result.trim_end()
+}
+
+pub fn pattern_rng(seed: lua.Value,owner: str) -> std.rand.Rng fails { lua.Error } {
+    let value=expect_number(seed,"La semilla de $owner")?
+    if value<0.0 || value>1.0 { fail invalid("La semilla de $owner debe estar entre 0 y 1.") }
+    std.rand.seeded((value*4503599627370496.0).to_u64())
+}
+
+pub fn lightning(a: [lua.Value]) -> str fails { lua.Error } {
+    if a.len()!=9 { fail invalid("Faltan parámetros de shape.lightning.") }
+    let length=expect_number(a[1],"La longitud de shape.lightning")?
+    let small=expect_number(a[2],"El paso mínimo de shape.lightning")?
+    let large=expect_number(a[3],"El paso máximo de shape.lightning")?
+    let height=expect_number(a[4],"La amplitud de shape.lightning")?
+    let width=expect_number(a[5],"El grosor de shape.lightning")?
+    let mode=string_arg(a,6)
+    let scale=expect_number(a[7],"La escala de shape.lightning")?
+    if length<=0.0 { fail invalid("La longitud de shape.lightning debe ser mayor que 0. Recibido ${number(length)}.") }
+    if scale<=0.0 { fail invalid("La escala de shape.lightning debe ser mayor que 0. Recibido ${number(scale)}.") }
+    if width<=0.0 { fail invalid("El grosor de shape.lightning debe ser mayor que 0. Recibido ${number(width)}.") }
+    if small<=0.0 || large<small { fail invalid("En shape.lightning usa pasos positivos del menor al mayor. Se recibieron ${number(small)} como mínimo y ${number(large)} como máximo.") }
+    if height<0.0 || height/scale>2147483647.0 || height>1073741823.0 { fail invalid("La amplitud de shape.lightning está fuera de rango. Recibido ${number(height)}.") }
+    let taper=mode=="taper"
+    let broken=mode=="broken" || mode=="symmetric"
+    if !taper && !broken && mode!="constant" {
+        fail invalid("El perfil de shape.lightning debe ser taper, constant, broken o symmetric.")
+    }
+    if length>8192.0*large { fail invalid("La longitud de shape.lightning exige más de 8192 tramos. Aumenta el paso.") }
+    let rng=pattern_rng(a[8],"shape.lightning")?
+    let integer=RandomRange {}
+    let range=RandomRange { paired:true }
+    let signed=RandomRange { signed:true,factor:if broken { 1.0 } else { scale } }
+    let points: Vec<Point>=[Point { cmd:"m",x:0.0,y:0.0 }]
+    let x=0.0
+    while x<length {
+        if points.len()>8192 { fail invalid("shape.lightning supera los 8192 tramos. Aumenta el paso.") }
+        let step=if !broken { range.draw(mut rng,small,large) }
+            else if integer.draw(mut rng,10.0)==1.0 { integer.draw(mut rng,small).max(small.min(1.0)) }
+            else { range.draw(mut rng,0.7*large,large) }
+        x+=step
+        let y=if mode=="symmetric" { range.draw(mut rng,-height,height) }
+            else { signed.draw(mut rng,if broken { height } else { height/scale }) }
+        points.push(Point { cmd:"l",x:x,y:y })
+    }
+    let count=points.len()
+    let edge=if taper { count-1 } else { count }
+    for i in 0..edge {
+        let p=points[count-i-1]
+        let dy=if taper { range.draw(mut rng,0.0,width) } else { width }
+        points.push(Point { cmd:"l",x:p.x,y:p.y+dy })
+    }
+    draw(points)
+}
+
+pub fn shape_row(a: [lua.Value]) -> str fails { lua.Error } {
+    if a.len()!=6 { fail invalid("Faltan datos de shape.row.") }
+    let count=vec_len(a[1])
+    if count==0 || count>512 { fail invalid("shape.row necesita una lista de 1 a 512 dibujos.") }
+    let length=expect_number(a[2],"La longitud de shape.row")?
+    let gap=expect_number(a[3],"La separación de shape.row")?
+    let extra=expect_number(a[4],"La separación adicional de shape.row")?
+    if length<=0.0 || gap<0.0 || extra<0.0 {
+        fail invalid("En shape.row usa una longitud positiva y separaciones mayores o iguales a 0.")
+    }
+    let rng=pattern_rng(a[5],"shape.row")?
+    let paths: Vec<Vec<Point>>=[]
+    let steps: Vec<f64>=[]
+    let total: u64=0
+    for i in 1..count+1 {
+        let raw=at(a[1],i) ?? lua.Value.Nil
+        let text=raw.to_str() ?? { fail invalid("El dibujo $i de shape.row debe ser texto.") }
+        let points=try { coords(text)? } catch {
+            lua.Error { message,.. } => fail invalid("Dibujo $i de shape.row. $message"),
+        }
+        if points.is_empty() { fail invalid("El dibujo $i de shape.row está vacío.") }
+        total+=points.len()
+        if total>65536 { fail invalid("Las figuras de shape.row superan los 65 536 puntos.") }
+        let step=bounds(points).w+gap
+        if step<=0.0 { fail invalid("El dibujo $i de shape.row necesita ancho o separación.") }
+        paths.push(move points)
+        steps.push(step)
+    }
+    let x=0.0
+    let result=""
+    let range=RandomRange {}
+    total=0
+    let copies: u64=0
+    while x<length {
+        copies+=1
+        if copies>8192 { fail invalid("shape.row supera los 8192 dibujos. Reduce la longitud.") }
+        let i=range.draw(mut rng,count.to_f64()).to_u64()-1
+        total+=paths[i].len()
+        if total>65536 { fail invalid("La fila de shape.row supera los 65 536 puntos. Reduce la longitud.") }
+        result.push(draw(paths[i],x,0.0))
+        x+=steps[i]
+        if extra>0.0 && range.draw(mut rng,6.0)==3.0 { x+=extra }
+    }
+    result
+}
+
+pub fn bolt_path(a: [lua.Value]) -> str fails { lua.Error } {
+    if a.len()!=5 { fail invalid("shape.bolt requiere cantidad de nodos, amplitud y grosor.") }
+    let count=expect_number(a[1],"Los nodos de shape.bolt")?
+    let height=expect_number(a[2],"La amplitud de shape.bolt")?
+    let width=expect_number(a[3],"El grosor de shape.bolt")?
+    if count<1.0 || count>4096.0 || count!=count.floor() {
+        fail invalid("La cantidad de nodos de shape.bolt debe ser un entero de 1 a 4096.")
+    }
+    if height<=0.0 || width<=0.0 || height>100000.0 || width>100000.0 {
+        fail invalid("La amplitud y el grosor de shape.bolt deben ser positivos y no superar los 100 000 píxeles.")
+    }
+    let rng=pattern_rng(a[4],"shape.bolt")?
+    let step=RandomRange { paired:true }
+    let jitter=RandomRange { signed:true }
+    let pick=RandomRange {}
+    let forward:Vec<Point>=[]
+    let back:Vec<Point>=[]
+    let x=0.0
+    let y=0.0
+    for i in 0..count.to_u64()*3 {
+        let long=i%3==0
+        x+=if long { step.draw(mut rng,4.0,8.0) } else { step.draw(mut rng,2.0,5.0) }
+        y+=jitter.draw(mut rng,if long { height } else { width })
+        forward.push(Point { x:x,y:y,cmd:if i==0 { "m" } else { "l" } })
+    }
+    for i in 0..forward.len() {
+        let p=forward[i]
+        let spread=i%3==1
+        let dx=if spread { jitter.draw(mut rng,width) } else { 0.0 }
+        let dy=if spread { jitter.draw(mut rng,width) }
+            else if pick.draw(mut rng,5.0)==1.0 { pick.draw(mut rng,(width-1.0).max(1.0)) }
+            else { 0.0 }
+        back.push(Point { x:p.x+dx,y:p.y+dy,cmd:"l" })
+    }
+    let out=draw(forward,-forward[0].x,-forward[0].y)
+    for i in 0..back.len() {
+        let p=back[back.len()-1-i]
+        add_point(mut out,"l",p.x-forward[0].x,p.y-forward[0].y)
+    }
+    out
+}
+
+pub fn stairs(a: [lua.Value]) -> str fails { lua.Error } {
+    if a.len()!=6 { fail invalid("shape.stairs necesita pasos, anchura, altura y destino.") }
+    let n=expect_number(a[1],"La cantidad de pasos de shape.stairs")?
+    let w=expect_number(a[2],"El ancho de shape.stairs")?
+    let h=expect_number(a[3],"El alto de shape.stairs")?
+    let destination=expect_number(a[4],"El destino de shape.stairs")?
+    if n<0.0 || n>4096.0 || n!=n.floor() { fail invalid("La cantidad de pasos de shape.stairs debe ser un entero entre 0 y 4096.") }
+    if w<0.0 || h<0.0 || w>1000000.0 || h>1000000.0 { fail invalid("El ancho y el alto de shape.stairs deben estar entre 0 y 1 000 000.") }
+    let rng=pattern_rng(a[5],"shape.stairs")?
+    let range=RandomRange { paired:true }
+    let last=0.0
+    let out="m 0 0 l "
+    for i in 0..n.to_u64() {
+        let x=(range.draw(mut rng,-w/4.0,w/4.0)*4.0).ceil()
+        let y=(range.draw(mut rng,-h/4.0,h/4.0)*4.0).ceil()
+        add_point(mut out,"",last,y)
+        add_point(mut out,"",x,y)
+        last=x
+    }
+    add_point(mut out,"",last,0.0)
+    add_point(mut out,"",destination.ceil(),0.0)
+    out
+}

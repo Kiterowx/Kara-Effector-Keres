@@ -1,0 +1,596 @@
+namespace kite
+
+pub fn letter(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' }
+
+pub fn suffix(n: str, code: str) -> str {
+    match code {
+        "r" => "($n*ratio)",
+        "f" => "($n*frame_dur)",
+        "j" | "J" => "($n*$code)",
+        "li" | "lo" | "mid1" | "mid2" => "time_${code}($n)",
+        "lis" | "los" => "time_${code[0..2]}($n,'syl')",
+        "liw" | "low" => "time_${code[0..2]}($n,'word')",
+        "m" | "mr" | "m1" | "m2" | "mc3s" | "mc3w" | "ms3w" => "($n*module${code[1..code.len()]})",
+        "rm" => "($n*ratio*module)",
+        _ => "$n$code",
+    }
+}
+
+pub fn quote(s: str) -> str { std.json.encode(s) }
+
+pub fn literal_end(s: str, pos: u64) -> u64 {
+    let c = s.byte(pos)
+    if c == '"' || c == '\'' {
+        let i = pos+1
+        while i < s.len() {
+            let b = s.byte(i)
+            i += 1
+            if b == c { break }
+            if b == '\\' && i < s.len() { i += 1 }
+        }
+        return i
+    }
+    let comment = c == '-' && pos+1 < s.len() && s.byte(pos+1) == '-'
+    let a = if comment { pos+2 } else { pos }
+    if a < s.len() && s.byte(a) == '[' {
+        let b = a+1
+        while b < s.len() && s.byte(b) == '=' { b += 1 }
+        if b < s.len() && s.byte(b) == '[' {
+            let closing = "]${s[a+1..b]}]"
+            if (try s.find_from(closing,b+1)) is .Ok(end) { return end+closing.len() }
+            return s.len()
+        }
+    }
+    if comment { return s.find_from("\n",a) ?? s.len() }
+    pos
+}
+
+pub fn next_assignment(s: str,offset: u64) -> bool {
+    let i = offset
+    while i<s.len() && s.byte(i)<=32 { i += 1 }
+    if i==s.len() { return true }
+    if !letter(s.byte(i)) { return false }
+    while i<s.len() && (letter(s.byte(i)) || digit(s.byte(i))) { i += 1 }
+    while i<s.len() && s.byte(i)<=32 { i += 1 }
+    i<s.len() && s.byte(i)=='=' && (i+1==s.len() || s.byte(i+1)!='=')
+}
+
+priv fn assignment_value(f: Effect,s: str,pos: u64,line: u64,part: u64) fails { lua.Error } {
+    if pos>=s.len() || s.byte(pos)!='=' { return }
+    let i = pos+1
+    while i<s.len() && (s.byte(i)==' ' || s.byte(i)=='\t') { i+=1 }
+    if i==s.len() || s.byte(i)==';' || s.byte(i)==',' {
+        fail field_failure(f,31,line,"Falta el valor después de \"=\".",true,part)
+    }
+    if s.byte(i)=='-' { i+=1 }
+    let start = i
+    while i<s.len() && digit(s.byte(i)) { i+=1 }
+    if i==start || i==s.len() || s.byte(i)!=',' { return }
+    i+=1
+    while i<s.len() && (s.byte(i)==' ' || s.byte(i)=='\t') { i+=1 }
+    if i<s.len() && (digit(s.byte(i)) || s.byte(i)=='(' && i+1<s.len() && digit(s.byte(i+1))) {
+        fail field_failure(f,31,line,"Usa el punto decimal, por ejemplo 1.5f. Para asignar dos valores, escribe dos nombres como en x, y = 1, 5.",true,part)
+    }
+}
+
+priv fn assigned_reference(s: str,pos: u64) -> Option<(u64,u64)> {
+    if pos>=s.len() || s.byte(pos)!='=' { return .None }
+    let i=pos+1
+    while i<s.len() && s.byte(i)<=32 { i+=1 }
+    let a=i
+    loop {
+        if i==s.len() || !letter(s.byte(i)) { return .None }
+        while i<s.len() && (letter(s.byte(i)) || digit(s.byte(i))) { i+=1 }
+        if i==s.len() || s.byte(i)!='.' { break }
+        i+=1
+    }
+    let b=i
+    let ref=s[a..b]
+    if ref=="nil" || ref=="true" || ref=="false" || ref=="end" || ref=="function" { return .None }
+    while i<s.len() && (s.byte(i)==' ' || s.byte(i)=='\t' || s.byte(i)=='\r') { i+=1 }
+    if i==s.len() || s.byte(i)==';' || s.byte(i)==',' && next_assignment(s,i+1) { return .Some((a,b)) }
+    if s.byte(i)!='\n' { return .None }
+    while i<s.len() && s.byte(i)<=32 { i+=1 }
+    if i==s.len() { return .Some((a,b)) }
+    if !letter(s.byte(i)) { return .None }
+    let next=i
+    while i<s.len() && (letter(s.byte(i)) || digit(s.byte(i))) { i+=1 }
+    let word=s[next..i]
+    if word=="and" || word=="or" { return .None }
+    .Some((a,b))
+}
+
+priv fn variables(f: Effect) -> str fails { lua.Error } {
+    let source = expr(f.variables)
+    let prefix = "function _vars() _ke=31; _ke_part=0; _ke_line=0\n"
+    if source.trim().is_empty() { return "${prefix}return {} end\n" }
+    let table = "function _vars() _ke=31; _ke_line=0; return _ke_table({\n$source\n}) end\n"
+    let declarative = (try lua.compile(table)).is_ok()
+    let declared: Map<str,(u64,u64)> = []
+    let depth: u64 = 0
+    let line: u64 = 1
+    let start = true
+    let i: u64 = 0
+    let body = ""
+    let prev: u64 = 0
+    let marked = false
+    let last_row:u64=0
+    let part:u64=0
+    let local_decl = false
+    while i < source.len() {
+        let c = source.byte(i)
+        let skip = literal_end(source,i)
+        if skip > i {
+            if start && c != '-' && declarative { return table }
+            while i < skip {
+                if source.byte(i) == '\n' { line += 1 }
+                i += 1
+            }
+        } else if letter(c) {
+            let a = i
+            while i < source.len() && (letter(source.byte(i)) || digit(source.byte(i))) { i += 1 }
+            let word = source[a..i]
+            if start {
+                let assignment = false
+                let named = word=="function"
+                let k = if named { i } else { a }
+                let keys: Vec<str> = []
+                if word!="local" {
+                    loop {
+                        while k<source.len() && source.byte(k)<=32 { k+=1 }
+                        if k==source.len() || !letter(source.byte(k)) { break }
+                        let key = k
+                        while k<source.len() && (letter(source.byte(k)) || digit(source.byte(k))) { k+=1 }
+                        keys.push(source[key..k].clone())
+                        let end = k
+                        while k<source.len() && source.byte(k)<=32 { k+=1 }
+                        if named {
+                            assignment=k<source.len() && source.byte(k)=='('
+                            break
+                        }
+                        if k<source.len() && source.byte(k)==',' { k+=1; continue }
+                        assignment = k<source.len() && source.byte(k)=='=' && (k+1==source.len() || source.byte(k+1)!='=')
+                        if local_decl && !assignment { assignment=true; k=end }
+                        break
+                    }
+                }
+                let call=k<source.len() && (source.byte(k)=='(' || source.byte(k)=='.' || source.byte(k)==':' || source.byte(k)=='[')
+                if !marked && (assignment || call || word=="local" || word=="replay" || word=="maxloop") {
+                    body.push(source[prev..a])
+                    part=if line==last_row { part+1 } else { 1u64 }
+                    last_row=line
+                    body.push("_ke_line,_ke_part=$line,$part; ")
+                    prev = a
+                    marked = true
+                }
+                if assignment {
+                    if keys.len()==1 && !named {
+                        assignment_value(f,source,k,line,part)?
+                        if assigned_reference(source,k) is .Some((left,right)) {
+                            body.push(source[prev..left])
+                            body.push("_ke_reference(${source[left..right]})")
+                            prev=right
+                        }
+                    }
+                    for key in keys { declared.insert(key.clone(),(line,part)) }
+                    while i<k {
+                        if source.byte(i)=='\n' { line+=1 }
+                        i+=1
+                    }
+                }
+                local_decl = word=="local"
+                start = local_decl
+            }
+            if word == "function" || word == "if" || word == "do" || word == "repeat" { depth += 1 }
+            else if word == "end" || word == "until" { if depth > 0 { depth -= 1 } }
+        } else {
+            if c == '\n' { line += 1 }
+            if start && c > 32 && declarative { return table }
+            if c == '(' || c == '{' || c == '[' { depth += 1 }
+            if depth > 0 && (c == ')' || c == '}' || c == ']') { depth -= 1 }
+            if depth == 0 && (c == ';' || c == ',' && next_assignment(source,i+1) || c == '\n' && !declarative) {
+                if c == ',' {
+                    body.push(source[prev..i])
+                    body.push(";")
+                    prev = i+1
+                }
+                start = true
+                local_decl = false
+                marked = false
+            }
+            i += std.text.scalar_len(c)
+        }
+    }
+    body.push(source[prev..source.len()])
+    let names = ""
+    for key in declared.keys() {
+        let (row,index) = declared.get_cloned(key) ?? (1u64,1u64)
+        names.push("$key=_ke_variable($key,'$key',$row,$index),")
+    }
+    let function = "$prefix$body\nreturn {$names} end\n"
+    if (try lua.compile(function)).is_ok() { return function }
+    if declarative { return table }
+    "$prefix$source\nreturn {} end\n"
+}
+
+pub fn expr(s: str) -> str { compile_expr(s,true) }
+
+priv fn checked_call(source: str,pos: u64) -> bool {
+    let end=pos
+    while end>0 && source.byte(end-1)<=32 { end-=1 }
+    let start=end
+    while start>0 && (letter(source.byte(start-1)) || digit(source.byte(start-1)) || source.byte(start-1)=='.') { start-=1 }
+    if start==end || end-start>80 { return false }
+    let name=source[start..end]
+    let helper=match name {
+        "abs" | "ceil" | "floor" | "rad" | "deg" | "sin" | "cos" | "tan" | "sqrt" | "format" | "string.format" |
+        "R" | "Rs" | "Rr" | "Rd" | "Rc" | "Rm" | "Rsr" | "Rrs" | "Rdr" | "Rcr" | "Rmr" | "Rds" | "Rcs" |
+        "Rms" | "Rdrs" | "Rcrs" | "Rmrs" | "Re" | "Rf" | "Rf2" => true,
+        _ => name.starts_with("shape.") || name.starts_with("graph.") || name.starts_with("time_") ||
+            name.starts_with("math.") || name.starts_with("tag.") || name.starts_with("text.") ||
+            name.starts_with("color.") || name.starts_with("alpha."),
+    }
+    if !helper { return false }
+    let before=start
+    while before>0 && source.byte(before-1)<=32 { before-=1 }
+    !source[0..before].ends_with("function")
+}
+
+priv fn member_end(s: str,start: u64) -> u64 {
+    let i=start
+    while i<s.len() && (letter(s.byte(i)) || digit(s.byte(i))) { i+=1 }
+    if i==s.len() || s.byte(i)!='.' { return i }
+    let scope=s[start..i]
+    match scope {
+        "var" | "syl" | "word" | "char" | "line" | "l" | "fx" | "unit" | "shape" | "text" |
+        "color" | "tag" | "graph" | "hira" | "kata" | "roma" | "furi" => {},
+        _ => return i,
+    }
+    while i+1<s.len() && s.byte(i)=='.' && letter(s.byte(i+1)) {
+        i+=1
+        while i<s.len() && (letter(s.byte(i)) || digit(s.byte(i))) { i+=1 }
+        if scope!="var" { break }
+    }
+    i
+}
+
+priv fn named_argument(source: str,pos: u64) -> Option<(u64,u64)> {
+    let i=pos+1
+    while i<source.len() && source.byte(i)<=32 { i+=1 }
+    if i==source.len() || !letter(source.byte(i)) { return .None }
+    let start=i
+    let end=member_end(source,start)
+    let key=source[start..end]
+    if key=="true" || key=="false" || key=="nil" || key=="end" || key.len()>128 { return .None }
+    i=end
+    while i<source.len() && source.byte(i)<=32 { i+=1 }
+    if i<source.len() && (source.byte(i)==',' || source.byte(i)==')' || source.byte(i)=='}') { return .Some((start,end)) }
+    .None
+}
+
+priv fn choice_value(s: str,start: u64,pos: u64) -> bool {
+    if s[pos..s.len()].starts_with("and") && (pos+3==s.len() || s.byte(pos+3)<=32 || s.byte(pos+3)=='(') {
+        return s[start..pos].starts_with("var.")
+    }
+    if !s[pos..s.len()].starts_with("or") || pos+2<s.len() && (letter(s.byte(pos+2)) || digit(s.byte(pos+2))) { return false }
+    let left=start
+    while left>0 && s.byte(left-1)<=32 { left-=1 }
+    s[0..left].ends_with("and") && (left==3 || !letter(s.byte(left-4)) && !digit(s.byte(left-4)))
+}
+
+priv fn compile_expr(s: str,tracks: bool) -> str {
+    let out = ""
+    let calls:Vec<u8>=[]
+    let base: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        let skip = literal_end(s,i)
+        if skip > i {
+            if tracks && (c == '"' || c == '\'') && skip > i+2 && s.byte(skip-1) == c {
+                let raw = s[i+1..skip-1]
+                let motion = if raw.starts_with("-") { raw[1..raw.len()].clone() } else { raw.clone() }
+                let prefix=s[0..i].trim_end()
+                let caller=if prefix.ends_with("(") { prefix[0..prefix.len()-1].trim_end() } else { "" }
+                let tracked=motion.starts_with("shape.rmove") || motion.starts_with("shape.lmove") ||
+                    motion.starts_with("shape.omove") || motion.starts_with("shape.smove") || motion.starts_with("shape.jump")
+                if tracked &&
+                    (caller.ends_with("tag.clip") || caller.ends_with("tag.clip2")) && motion.ends_with(")") {
+                    let hide = if raw.starts_with("-") { "1" } else { "0" }
+                    out.push(s[base..i])
+                    let unescaped = motion.replace("\\\"","\"").replace("\\'","'").replace("\\\\","\\")
+                    out.push("{track=function() return ${compile_expr(unescaped,false)} end,hide=$hide}")
+                    base = skip
+                }
+            }
+            i = skip
+        } else if c=='(' || c=='{' || c=='[' || c==',' {
+            if c!=',' { calls.push(if c=='{' { 2 } else if c=='(' && checked_call(s,i) { 1 } else { 0 }) }
+            let check=if calls.is_empty() { 0u8 } else { calls[calls.len()-1] }
+            if check!=0 && named_argument(s,i) is .Some((start,end)) &&
+                (check==1 || s[start..end].contains(".")) {
+                let key=s[start..end]
+                out.push(s[base..start])
+                out.push("_ke_argument($key,\"$key\")")
+                base=end
+                i=end
+            } else { i+=1 }
+        } else if c==')' || c=='}' || c==']' {
+            let _=calls.pop() ?? 0
+            i+=1
+        } else if c == '#' && i+7 <= s.len() {
+            let k = i+1
+            while k < i+7 && is_hex(s.byte(k)) { k += 1 }
+            if k == i+7 && (k == s.len() || !letter(s.byte(k)) && !digit(s.byte(k))) {
+                out.push(s[base..i])
+                out.push("'&H${s[i+5..i+7]}${s[i+3..i+5]}${s[i+1..i+3]}&'")
+                base = k
+                i = k
+            } else { i += 1 }
+        } else if (digit(c) || c=='.' && i+1<s.len() && digit(s.byte(i+1))) &&
+            (i == 0 || !letter(s.byte(i-1)) && !digit(s.byte(i-1))) {
+            let start = i
+            while i < s.len() && digit(s.byte(i)) { i += 1 }
+            if i+1 < s.len() && s.byte(i) == '.' && digit(s.byte(i+1)) {
+                i += 1
+                while i < s.len() && digit(s.byte(i)) { i += 1 }
+            }
+            if i<s.len() && (s.byte(i)=='e' || s.byte(i)=='E') {
+                let j = i+1
+                if j<s.len() && (s.byte(j)=='+' || s.byte(j)=='-') { j+=1 }
+                if j<s.len() && digit(s.byte(j)) {
+                    i=j+1
+                    while i<s.len() && digit(s.byte(i)) { i+=1 }
+                }
+            }
+            if i < s.len() && letter(s.byte(i)) {
+                let k = i
+                while i < s.len() && (letter(s.byte(i)) || digit(s.byte(i))) { i += 1 }
+                let code = s[k..i]
+                if start > base && s.byte(start-1) == '-' &&
+                    (code.starts_with("li") || code.starts_with("lo") || code.starts_with("mid")) {
+                    let prev = start-1
+                    while prev > 0 && s.byte(prev-1) <= 32 { prev -= 1 }
+                    if prev == 0 || s.byte(prev-1)<128 && "=({[,;+-*/%^".contains(s[prev-1..prev]) { start -= 1 }
+                }
+                out.push(s[base..start])
+                out.push(suffix(s[start..k],code))
+                base = i
+            } else if i+6 < s.len() && s.byte(i) == ':' && s.byte(i+3) == ':' && s.byte(i+6) == '.' {
+                let k = i+7
+                while k < s.len() && digit(s.byte(k)) { k += 1 }
+                if digit(s.byte(i+1)) && digit(s.byte(i+2)) && digit(s.byte(i+4)) && digit(s.byte(i+5)) {
+                    let hh = std.num.parse_f64(s[start..i]) ?? 0.0
+                    let mm = std.num.parse_f64(s[i+1..i+3]) ?? 0.0
+                    let ss = std.num.parse_f64(s[i+4..k]) ?? 0.0
+                    out.push(s[base..start])
+                    out.push(number((hh*3600.0+mm*60.0+ss)*1000.0))
+                    base = k
+                    i = k
+                }
+            }
+        } else if letter(c) {
+            let start=i
+            i=member_end(s,i)
+            if i-start>128 || !s[start..i].contains(".") || start>0 && s.byte(start-1)=='.' { continue }
+            let pos=i
+            while pos<s.len() && s.byte(pos)<=32 { pos+=1 }
+            if choice_value(s,start,pos) {
+                let key=s[start..i]
+                out.push(s[base..start])
+                out.push("_ke_choice($key,\"$key\")")
+                base=i
+                continue
+            }
+            if pos+2>=s.len() || s.byte(pos+1)!='=' || s.byte(pos)!='=' && s.byte(pos)!='~' { continue }
+            pos+=2
+            while pos<s.len() && s.byte(pos)<=32 { pos+=1 }
+            if pos==s.len() { continue }
+            let other=member_end(s,pos)
+            if !digit(s.byte(pos)) && s.byte(pos)!='"' && s.byte(pos)!='\'' && !s[pos..other].contains(".") { continue }
+            let key=s[start..i]
+            out.push(s[base..start])
+            out.push("_ke_argument($key,\"$key\")")
+            base=i
+            if !digit(s.byte(pos)) && other-pos<=128 && (other==s.len() || s.byte(other)<=32 || s.byte(other)==')' || s.byte(other)==',' || s.byte(other)==';') {
+                let right=s[pos..other]
+                out.push(s[i..pos])
+                out.push("_ke_argument($right,\"$right\")")
+                base=other
+                i=other
+            }
+        } else {
+            i += std.text.scalar_len(c)
+        }
+    }
+    out.push(s[base..s.len()])
+    out
+}
+
+priv fn value(s: str, fallback: str) -> str { if s.is_empty() { fallback.clone() } else { expr(s) } }
+
+priv fn auto_variable(key: str,unit: str) -> str {
+    match key {
+        "layer" | "style" | "actor" | "margin_l" | "margin_r" | "margin_v" | "margin_t" | "margin_b" |
+        "scale_x" | "scale_y" | "angle" | "outline" | "shadow" | "fontsize" | "fontname" | "spacing" |
+        "color1" | "color2" | "color3" | "color4" | "alpha1" | "alpha2" | "alpha3" | "alpha4" | "align" => return "line.$key",
+        "linen" => return "line.n",
+        "syln" => return "syl.n",
+        "furin" => return "furi.n",
+        "charn" => return "char.n",
+        "wordn" => return "word.n",
+        "fxn" => return "maxj",
+        "fxi" => return "j",
+        "fxmid" => return "(fx.start_time+fx.dur/2)",
+        "fxleft" => return "fx.move_l1",
+        "fxcenter" | "fxx" => return "fx.move_x1",
+        "fxright" => return "fx.move_r1",
+        "fxtop" => return "fx.move_t1",
+        "fxmiddle" | "fxy" => return "fx.move_y1",
+        "fxbottom" => return "fx.move_b1",
+        "fxwidth" => return "val_width",
+        "fxheight" => return "val_height",
+        _ => {},
+    }
+    let obj = unit.clone()
+    let start: u64 = 0
+    if key.starts_with("fx") && key != "fx" {
+        obj = "fx"
+        start = 2
+    } else if key.len() > 1 {
+        obj = match key.byte(0) {
+            'c' => "char",
+            's' => "syl",
+            'w' => "word",
+            'f' => "furi",
+            'l' => "line",
+            _ => "",
+        }
+        if obj.is_empty() || key=="left" || key=="center" || key=="start" || key=="width" {
+            obj = unit.clone()
+        } else { start = 1 }
+    }
+    let part = key[start..key.len()]
+    match part {
+        "start" => "$obj.start_time",
+        "end" => "$obj.end_time",
+        "mid" => "$obj.mid_time",
+        "kdur" => "($obj.dur/10)",
+        "x" => "$obj.center",
+        "y" => "$obj.middle",
+        "dur" | "i" | "n" | "left" | "center" | "right" | "top" | "middle" | "bottom" | "width" | "height" => "$obj.$part",
+        _ => "",
+    }
+}
+
+priv fn auto4(f: Effect,tags: str) -> str fails { lua.Error } {
+    let fragments: Vec<str> = []
+    let source = if tags.starts_with("|!") { tags.replace("|","") }
+        else if tags.starts_with("|") { tags.replace("|","!") }
+        else { tags.clone() }
+    let unit = if f.template == "Line" || f.template == "Translation Line" { "line" } else { "unit" }
+    let i: u64 = 0
+    let base: u64 = 0
+    let code = ""
+    let inside = false
+    while i < source.len() {
+        let ch = source.byte(i)
+        if inside {
+            let end = literal_end(source,i)
+            if end > i { i = end; continue }
+        }
+        if ch == '!' {
+            if inside {
+                code.push(source[base..i])
+                if code.trim().is_empty() { fail field_failure(f,30,0,"Falta una expresión entre los signos de exclamación.") }
+                fragments.push("_ke_text((${expr(code)}))")
+                code = ""
+            } else if i > base { fragments.push(quote(source[base..i])) }
+            inside = !inside
+            i += 1
+            base = i
+        } else if ch == '$' && i+1 < source.len() && letter(source.byte(i+1)) {
+            let k = i+1
+            while k < source.len() && (letter(source.byte(k)) || digit(source.byte(k))) { k += 1 }
+            let name = source[i+1..k]
+            let v = auto_variable(name,unit)
+            if v.is_empty() { fail field_failure(f,30,0,"Variable de Auto-4 desconocida. Revisa ${source[i..k]}.") }
+            if inside {
+                code.push(source[base..i])
+                code.push(v)
+            } else {
+                if i > base { fragments.push(quote(source[base..i])) }
+                fragments.push("_ke_text($v)")
+            }
+            i = k
+            base = i
+        } else { i += std.text.scalar_len(ch) }
+    }
+    if inside { fail field_failure(f,30,0,"Falta el signo ! que cierra la expresión de Auto-4.") }
+    if base < source.len() { fragments.push(quote(source[base..source.len()])) }
+    if fragments.is_empty() { return "''" }
+    std.text.join(fragments," .. ")
+}
+
+priv fn series(id: u64,name: str,code: str,limit: u64 = 1) -> str {
+    if code.is_empty() { return "local $name={}\n" }
+    let count = arguments(code).len()
+    "_ke=$id; local $name=_ke_numbers($count,$limit,{$code\n})\n"
+}
+
+priv fn scalar(id: u64,name: str,code: str) -> str {
+    "_ke=$id; $name=_ke_number(($code\n))\n"
+}
+
+pub fn formula(f: Effect) -> str fails { lua.Error } {
+    let init = variables(f)?
+    if !f.variables.trim().is_empty() {
+        for id in 12u64..32 {
+            if f.expression(id).contains("var.loop") {
+                init.push("_repeat_vars=true\n")
+                break
+            }
+        }
+    }
+    let first = value(f.start,"line.start_time")
+    let last = value(f.stop,"line.end_time")
+    let clock = if first.starts_with("retime(") || first.starts_with("retime (") { "_ke=12; $first\n" }
+        else { "${scalar(12,"fx.start_time",first)}${scalar(13,"fx.end_time",last)}fx.dur=fx.end_time-fx.start_time\n" }
+    let template = f.template.starts_with("Template Line")
+    let source = f.tags.clone()
+    if template {
+        let head = "''"
+        if source.starts_with("|") && (try source.find_from("|",1)) is .Ok(end) {
+            let item = source[1..end].trim()
+            head = if item.contains("!") || item.starts_with("\\") { auto4(f,item)? } else { expr(item) }
+            source = source[end+1..source.len()].clone()
+        }
+        init.push("function _head()\n_ke=30; return _ke_text(($head\n)) end\n")
+    }
+    let tags = if f.auto4 || template { auto4(f,source)? } else { expr(source) }
+    let conversion = match f.template {
+        "Convert to Hiragana" => "hira.text",
+        "Convert to Katakana" => "kata.text",
+        "Convert to Romaji" => "roma.text",
+        _ => "",
+    }
+    let result = if !conversion.is_empty() && (f.result == "syl.text" || f.result.is_empty() || f.result=="unit.text") {
+        conversion.clone()
+    } else { value(f.result,"unit.text") }
+    if !conversion.is_empty() && f.modify { init.push("_full_kana=true\n") }
+    let text = if f.result.starts_with("m ") || f.result.starts_with("{\\") { quote(f.result) } else { result.clone() }
+    let passthrough=template && (text=="line.text_stripped" || text=="line.text" || text=="l.text_stripped" || text=="l.text")
+    let mutator=if passthrough { "unit.text" } else { text.clone() }
+    init.push("function _loops()\n")
+    init.push(series(27,"_ke_counts",value(f.loops,"1"),3))
+    init.push("return _ke_counts end\nfunction _timing()\n$clock end\nfunction _curve()\n")
+    init.push(series(16,"_ke_a",value(f.from,"0")))
+    init.push(series(17,"_ke_b",value(f.to,"1")))
+    init.push(series(20,"_ke_sx",value(f.scale_x,"1"),2))
+    init.push(series(21,"_ke_sy",value(f.scale_y,"1"),2))
+    init.push("return _ke_a,_ke_b,_ke_sx,_ke_sy end\nfunction _center()\n")
+    init.push(series(18,"_ke_a",value(f.cx,"unit.center")))
+    init.push(series(19,"_ke_b",value(f.cy,"unit.middle")))
+    init.push("return _ke_a,_ke_b end\nfunction _point()\n")
+    init.push(scalar(14,"local _ke_px",value(f.fun_x,"0")))
+    init.push(scalar(15,"local _ke_py",value(f.fun_y,"0")))
+    init.push("return _ke_px,_ke_py end\nfunction _size()\n")
+    init.push(series(28,"_ke_z",expr(f.size),2))
+    init.push(series(22,"_ke_a",expr(f.align)))
+    init.push(series(23,"_ke_layer",value(f.layer,"line.layer")))
+    init.push("return _ke_z,_ke_a,_ke_layer end\nfunction _move()\n")
+    init.push(series(24,"_ke_dx",expr(f.move_x),2))
+    init.push(series(25,"_ke_dy",expr(f.move_y),2))
+    init.push(series(26,"_ke_dt",expr(f.move_t),2))
+    init.push("return _ke_dx,_ke_dy,_ke_dt end\n")
+    let count = if tags.trim().is_empty() { 0u64 } else { 1u64 }
+    init.push("function _tags()\n_ke=30; return _ke_tags({$tags\n},$count) end\n")
+    init.push("function _result()\n_ke=29; return _ke_text(($mutator\n)) end\n")
+    if init.contains("Ac") || init.contains("Ao") || init.contains("Dc") || init.contains("Do") { init.push("_filter_angle=true\n") }
+    if init.contains("without.") { init.push("_use_mask=true\n") }
+    if init.contains("hira.") || init.contains("kata.") || init.contains("roma.") ||
+        init.contains("line.hira") || init.contains("line.kata") || init.contains("line.roma") {
+        init.push("_use_kana=true\n")
+    }
+    init
+}

@@ -1,0 +1,388 @@
+namespace kite
+
+pub fn collection_helpers() -> str {
+    r#"
+do
+local function collection(t,name)
+  t=resolve(t)
+  if type(t)~='table' then error('table.'..name..' necesita una tabla. Recibido '..received(t)..'.') end
+  return t
+end
+local function count(v,name)
+  v=finite(resolve(v),'La cantidad de table.'..name)
+  if v<1 or v>100000 or v~=floor(v) then error('La cantidad de table.'..name..' debe ser un entero del 1 al 100000.') end
+  return v
+end
+local function array(...)
+  if select('#',...)==1 and type(...)=='table' then return ... end
+  return {...}
+end
+local function duplicate(v,seen)
+  if type(v)~='table' then return v end
+  if seen[v] then return seen[v] end
+  local out={}
+  seen[v]=out
+  for k,x in pairs(v) do out[duplicate(k,seen)]=duplicate(x,seen) end
+  local meta=getmetatable(v)
+  if type(meta)=='table' then setmetatable(out,meta) end
+  return out
+end
+function table.duplicate(t) return duplicate(resolve(t),{}) end
+local function same(x,y,seen)
+  if x==y then return true end
+  if type(x)~='table' or type(y)~='table' then return false end
+  if seen[x] then return seen[x]==y end
+  seen[x]=y
+  for k,v in pairs(x) do if not same(v,y[k],seen) then return false end end
+  for k in pairs(y) do if x[k]==nil then return false end end
+  seen[x]=nil
+  return true
+end
+function table.compare(x,y) return same(resolve(x),resolve(y),{}) end
+function table.create(n,value)
+  if n==nil then n=1 else n=ceil(abs(finite(resolve(n),'La cantidad de table.create'))) end
+  if n>100000 then error('table.create admite hasta 100000 elementos.') end
+  local out={}
+  for i=1,n do
+    if type(value)=='function' then out[i]=value(i)
+    elseif type(value)=='table' then out[i]=duplicate(value,{})
+    else out[i]=value end
+  end
+  return out
+end
+function table.inserttable(dest,values,index)
+  dest=collection(dest,'inserttable')
+  values=collection(values,'inserttable')
+  if dest==values then values=table.duplicate(values) end
+  index=resolve(index)
+  if index==nil then index=#dest+1 end
+  if type(index)~='number' or index<1 or index>#dest+1 or index~=floor(index) then
+    error('El índice de table.inserttable debe estar entre 1 y '..(#dest+1)..'.')
+  end
+  local n=#values
+  for i=#dest,index,-1 do dest[i+n]=dest[i] end
+  for i=1,n do dest[index+i-1]=values[i] end
+  return dest
+end
+function table.reverse(t)
+  t=collection(t,'reverse')
+  local out={}
+  for i=#t,1,-1 do out[#out+1]=t[i] end
+  return out
+end
+function table.cyclic(t)
+  t=collection(t,'cyclic')
+  local out={}
+  for _,v in ipairs(t) do out[#out+1]=v end
+  for i=#t-1,2,-1 do out[#out+1]=t[i] end
+  return out
+end
+local function prefixes(group,t,...)
+  local args,out=array(...),{}
+  for _,v in ipairs(collection(t,group and 'concat2' or 'concat1')) do
+    local row=group and {} or out
+    for _,prefix in ipairs(args) do row[#row+1]=prefix..v end
+    if group then out[#out+1]=table.concat(row) end
+  end
+  return out
+end
+function table.concat1(...) return prefixes(false,...) end
+function table.concat2(...) return prefixes(true,...) end
+local function columns(mode,...)
+  local src=array(...)
+  local out,n={},0
+  if mode=='twin' and #src>0 then n=#collection(src[1],mode) end
+  for i,v in ipairs(src) do
+    if mode=='twin' then n=math.min(n,#collection(v,mode))
+    elseif type(v)=='table' then n=math.max(n,#v)
+    else n=math.max(n,1) end
+  end
+  for i=1,n do
+    local row={}
+    for k,v in ipairs(src) do
+      if type(v)~='table' then row[k]=v
+      elseif mode=='twin' then row[k]=v[i]
+      elseif mode=='concat3' and #v>0 then row[k]=v[(i-1)%#v+1]
+      else row[k]=v[i] or '' end
+    end
+    out[i]=mode=='twin' and row or table.concat(row)
+  end
+  return out
+end
+function table.concat3(...) return columns('concat3',...) end
+function table.concat4(...) return columns('concat4',...) end
+function table.twin(...) return columns('twin',...) end
+function table.inpack(t,n)
+  t,n=collection(t,'inpack'),resolve(n)
+  if type(n)=='table' then n=math.max(1,ceil(#t/count(n[1],'inpack')))
+  elseif n==nil then n=2 else n=count(n,'inpack') end
+  local out={}
+  for i=1,#t,n do
+    local row={}
+    for k=i,math.min(i+n-1,#t) do row[#row+1]=t[k] end
+    out[#out+1]=row
+  end
+  return out
+end
+function table.filter(t,fn)
+  if type(fn)~='function' then error('El filtro de table.filter debe ser una función de índice y valor.') end
+  local out={}
+  for k,v in pairs(collection(t,'filter')) do
+    if fn(k,v) then out[#out+1]=v end
+  end
+  return out
+end
+function table.replay(n,...)
+  n=math.round(abs(finite(resolve(n),'La cantidad de table.replay')))
+  local args,out=array(...),{}
+  if n<0 or n>100000 or n*#args>100000 then error('table.replay admite hasta 100000 elementos.') end
+  for i=1,n do
+    for _,v in ipairs(args) do out[#out+1]=resolve(v) end
+  end
+  return out
+end
+local function ordered(a,b)
+  local x,n=tostring(a):match('^(.-)%s*(%d+)$')
+  local y,m=tostring(b):match('^(.-)%s*(%d+)$')
+  if x and x==y then return tonumber(n)<tonumber(m) end
+  return a<b
+end
+local function first(a)
+  if type(a)=='table' then return a[1] end
+  return a
+end
+function table.op(t,mode,extra)
+  t=collection(t,'op')
+  local out={}
+  if type(mode)=='function' then
+    for k,v in pairs(t) do out[k]=mode(v) end
+    return out
+  end
+  if mode=='concat' then return table.concat(t,extra or '') end
+  if mode=='inverse' then return table.reverse(t) end
+  if mode=='idx' then
+    local keys={}
+    for k,v in pairs(t) do
+      if type(k)=='number' then keys[#keys+1]=k else out[k]=v end
+    end
+    table.sort(keys)
+    for _,k in ipairs(keys) do out[#out+1]=t[k] end
+    return out
+  end
+  if mode=='move' or mode=='move2' then
+    local offset=extra==nil and 0 or ceil(finite(extra,'El desplazamiento de table.op'))
+    for i,v in ipairs(t) do out[mode=='move' and i+offset or (i-1+offset)%#t+1]=v end
+    return out
+  end
+  if mode=='org' or mode=='org2' or mode=='order' then
+    out=table.duplicate(t)
+    if mode=='order' then table.sort(out,ordered)
+    elseif mode=='org' then table.sort(out,function(a,b) return first(a)<first(b) end)
+    else table.sort(out,function(a,b) return first(a)>first(b) end) end
+    return out
+  end
+  if mode=='round' then return math.round(t,extra) end
+  if mode=='add' or mode=='pro' or mode=='multi' then
+    local args=mode=='add' and type(extra)=='table' and extra or {extra}
+    if list_size(args,'table.op')<1 then error('Falta el valor para '..mode..' en table.op.') end
+    local function apply(x,i)
+      local operand=finite(args[(i-1)%#args+1],'El operando de table.op')
+      if mode=='add' then return x+operand end
+      return x*operand
+    end
+    for i,v in ipairs(t) do
+      if type(v)=='table' then
+        out[i]={}
+        for k,x in ipairs(v) do out[i][k]=apply(x,k) end
+      else out[i]=apply(v,i) end
+    end
+    return out
+  end
+  if mode=='max' or mode=='min' or mode=='rank' then
+    if #t==0 then return 0 end
+    local lo,hi=t[1],t[1]
+    for i=2,#t do
+      if t[i]<lo then lo=t[i] end
+      if t[i]>hi then hi=t[i] end
+    end
+    if mode=='rank' then return hi-lo end
+    if mode=='max' then return hi end
+    return lo
+  end
+  if mode~=nil and mode~='sum' and mode~='suma' and mode~='average' then
+    error('Operación desconocida en table.op. Recibido '..received(mode)..'.')
+  end
+  local total,n=0,#t
+  if extra~=nil and mode~='average' then n=math.min(n,floor(finite(extra,'La cantidad que se suma en table.op'))) end
+  for i=1,n do total=total+t[i] end
+  if mode=='average' and n>0 then return total/n end
+  return total
+end
+local function classify(v)
+  local k=type(v)
+  if k~='string' then return k end
+  if v:match('^%s*m%s+[%+%-]?[%d%.]+%s+[%+%-]?[%d%.]+') then return 'shape' end
+  if v:match('^\\i?clip%b()$') or v:match('^%s*[%d%.%-]+%s*,%s*[%d%.%-]+%s*,%s*[%d%.%-]+%s*,%s*[%d%.%-]+%s*$') then return 'clip' end
+  local hex=v:match('^&[Hh](%x+)&?$') or v:match('^#(%x+)$') or v:match('^(%x+)$')
+  if hex then
+    if #hex==6 or #hex==8 then return 'color' end
+    if #hex==2 then return 'alpha' end
+  end
+  return k
+end
+function table.type(t)
+  t=resolve(t)
+  if type(t)~='table' then return t end
+  local kind
+  for _,v in ipairs(t) do
+    local k=classify(resolve(v))
+    if kind and k~=kind then return 'mixed' end
+    kind=k
+  end
+  return kind or 'empty'
+end
+local function matches(value,key,pattern,replace,full)
+  if value==key then return true end
+  if type(key)=='table' then return same(value,key,{}) end
+  if type(key)~='string' then return false end
+  if classify(value)==key then return true end
+  if type(value)~='string' then return false end
+  if pattern and key==value:gsub(pattern,replace or '') then return true end
+  if full or key:find('%',1,true) then return value:match(key)~=nil end
+  return false
+end
+local function locate(t,key,pattern,replace)
+  for i,v in ipairs(collection(t,'index')) do
+    if matches(v,key,pattern,replace) then return i end
+  end
+end
+function table.inside(...) return locate(...)~=nil end
+function table.index(t,key,pattern,replace) return locate(t,key,pattern,replace) or key end
+function table.pos(t,key)
+  key=resolve(key)
+  local out={}
+  for k,v in pairs(collection(t,'pos')) do
+    if matches(v,key,nil,nil,true) then out[#out+1]=k end
+  end
+  return out
+end
+function table.count(t,key) return #table.pos(t,key) end
+local function select_values(name,t,...)
+  local keys,out,changed=array(...),{},false
+  local range=name=='retire' and type(keys[1])=='table' and keys[1]
+  if range and (type(range[1])~='number' or range[2]~=nil and type(range[2])~='number') then
+    error('table.retire requiere un intervalo de índices como {{2,4}}.')
+  end
+  for k,v in pairs(collection(t,name)) do
+    local found=false
+    if range then found=type(k)=='number' and k>=range[1] and k<=(range[2] or range[1])
+    else
+      for _,key in ipairs(keys) do
+        if matches(v,key,nil,nil,name~='retire') then found=true break end
+      end
+    end
+    if found then changed=true end
+    if found==(name=='match') then
+      if name=='retire' then out[#out+1]=v else out[k]=v end
+    end
+  end
+  if changed and name=='delete' then return table.op(out,'idx') end
+  return out
+end
+function table.retire(t,...) return select_values('retire',t,...) end
+function table.match(t,...) return select_values('match',t,...) end
+function table.delete(t,...) return select_values('delete',t,...) end
+function table.unique(t)
+  local out,seen={},{}
+  for _,v in ipairs(collection(t,'unique')) do
+    local known=seen[v]
+    if not known and type(v)=='table' then
+      for _,prev in ipairs(out) do if same(v,prev,{}) then known=true break end end
+    end
+    if not known then out[#out+1]=v seen[v]=true end
+  end
+  return out
+end
+function table.ipairs(t)
+  local out={}
+  for _,v in pairs(collection(t,'ipairs')) do
+    if type(v)=='table' then v=table.ipairs(v) end
+    out[#out+1]=v
+  end
+  return out
+end
+table.recall={}
+function table.remember(keys,values)
+  keys,values=collection(keys,'remember'),collection(values,'remember')
+  for i,k in ipairs(keys) do table.recall[k]=values[i] end
+  return unpack(values)
+end
+local previous
+function table.random(t)
+  t=resolve(t)
+  if t==nil then t=1 end
+  local numbers=type(t)=='number'
+  local n=numbers and count(t,'random') or list_size(t,'table.random')
+  if n==0 then error('La lista de table.random está vacía.') end
+  local function pick(i) if numbers then return i end return t[i] end
+  if n==1 then return pick(1) end
+  local value=pick(R(n))
+  if value==previous then value=pick(R(n)) end
+  previous=value
+  return value
+end
+function table.disorder(t)
+  t=resolve(t)
+  local out={}
+  if type(t)=='number' then
+    for i=1,count(t,'disorder') do out[i]=i end
+  else out=table.duplicate(collection(t,'disorder')) end
+  for i=#out,2,-1 do
+    local j=R(i)
+    out[i],out[j]=out[j],out[i]
+  end
+  return out
+end
+function table.combine(t,n)
+  t=collection(t,'combine')
+  n=math.round(abs(finite(resolve(n),'El tamaño de table.combine')))
+  if n>#t then return {} end
+  if n==0 then return {{}} end
+  local indices,out={},{}
+  for i=1,n do indices[i]=i end
+  while true do
+    if (#out+1)*n>100000 then error('Las combinaciones de table.combine superan 100000 valores.') end
+    local row={}
+    for i,k in ipairs(indices) do row[i]=t[k] end
+    out[#out+1]=row
+    local i=n
+    while i>0 and indices[i]==#t-n+i do i=i-1 end
+    if i==0 then return out end
+    indices[i]=indices[i]+1
+    for k=i+1,n do indices[k]=indices[k-1]+1 end
+  end
+end
+function table.permute(t)
+  t=collection(t,'permute')
+  if #t>7 then error('table.permute admite hasta 7 elementos.') end
+  local values,out={},{}
+  for i,v in ipairs(t) do values[i]=v end
+  local function visit(n)
+    if n<2 then
+      local row={}
+      for i,v in ipairs(values) do row[i]=v end
+      out[#out+1]=row
+      return
+    end
+    for i=1,n do
+      values[n],values[i]=values[i],values[n]
+      visit(n-1)
+      values[n],values[i]=values[i],values[n]
+    end
+  end
+  visit(#values)
+  return out
+end
+end
+"#
+}

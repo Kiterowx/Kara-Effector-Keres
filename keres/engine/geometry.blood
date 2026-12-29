@@ -1,0 +1,528 @@
+namespace kite
+
+pub struct Point {
+    pub x: f64
+    pub y: f64
+    pub cmd: str = ""
+}
+
+pub fn Point.dist(a: Point,b: Point) -> f64 {
+    std.f64.sqrt((b.x-a.x)*(b.x-a.x)+(b.y-a.y)*(b.y-a.y))
+}
+
+@derive(Copy)
+pub struct Box {
+    pub left: f64 = 0.0
+    pub top: f64 = 0.0
+    pub w: f64 = 0.0
+    pub h: f64 = 0.0
+}
+
+pub fn bound(x: f64, cap: u64 = 65536) -> u64 fails { lua.Error } {
+    if !x.is_finite() || x.abs() > cap.to_f64() { fail invalid("Se excedió el límite de puntos o pasos de la figura.") }
+    x.max(0.0).ceil().to_u64()
+}
+
+priv fn segment_size(cmd: str,count: u64) fails { lua.Error } {
+    if cmd.is_empty() { return }
+    if count==0 { fail invalid("Faltan coordenadas para la orden \"$cmd\" del dibujo.") }
+    if cmd=="b" && count%3!=0 {
+        fail invalid("Cada segmento de Bézier necesita dos puntos de control y un destino. Se recibieron $count puntos.")
+    }
+    if cmd=="s" && count<3 { fail invalid("Una curva \"s\" necesita al menos tres puntos.") }
+}
+
+priv fn parse_path(path: str,fragment: bool=false) -> Vec<Point> fails { lua.Error } {
+    let points: Vec<Point> = []
+    let x = 0.0
+    let second = false
+    let cmd = ""
+    let count: u64 = 0
+    let i: u64 = 0
+    let spline = false
+    while i<path.len() {
+        let c = path.byte(i)
+        if c=='-' || c=='+' || digit(c) || c=='.' {
+            if cmd.is_empty() { fail invalid("Empieza el dibujo por \"m\" y las coordenadas del primer punto.") }
+            let a = i
+            if c=='-' || c=='+' { i+=1 }
+            while i<path.len() && (digit(path.byte(i)) || path.byte(i)=='.') { i+=1 }
+            let v = std.num.parse_f64(path[a..i]) ?? std.f64.NAN
+            if !v.is_finite() || v.abs()>2147483647.0 {
+                fail invalid("Coordenada inválida en el dibujo cerca de «${excerpt(path[a..path.len()].clone(),48)}».")
+            }
+            if second {
+                if points.len()>=131072 { fail invalid("El dibujo supera 131 072 puntos.") }
+                points.push(Point { x: x,y: v,cmd: if count==0 { cmd.clone() } else { "" } })
+                count+=1
+            } else { x=v }
+            second=!second
+        } else if c<=32 || c==',' {
+            i+=1
+        } else if c=='{' {
+            let end = path.find_from("}",i) ?? { fail invalid("Falta cerrar el bloque de etiquetas del dibujo.") }
+            i=end+1
+        } else {
+            if second { fail invalid("Falta la coordenada Y del punto ${points.len()+1} del dibujo.") }
+            segment_size(cmd,count)?
+            if c=='c' {
+                if cmd=="s" || cmd=="p" { close_spline(mut points)? }
+                cmd=""
+                count=0
+                i+=1
+                continue
+            }
+            if c!='m' && c!='n' && c!='l' && c!='b' && c!='s' && c!='p' {
+                fail invalid("Orden de dibujo desconocida cerca de «${excerpt(path[i..path.len()].clone(),40)}». Usa m, n, l, b, s, p o c.")
+            }
+            if points.is_empty() && c!='m' && c!='n' && !(fragment && (c=='l' || c=='b')) { fail invalid("El primer punto del dibujo necesita la orden \"m\" o \"n\".") }
+            if c=='p' && cmd!="s" && cmd!="p" { fail invalid("La orden \"p\" solo puede continuar una curva \"s\".") }
+            if c=='s' { spline=true }
+            cmd=path[i..i+1].clone()
+            count=0
+            i+=1
+        }
+    }
+    if second { fail invalid("Falta la coordenada Y del último punto del dibujo.") }
+    segment_size(cmd,count)?
+    if spline { return convert_splines(points)? }
+    points
+}
+
+pub fn validate_path(path: str) fails { lua.Error } {
+    let points=parse_path(path)?
+    if points.is_empty() { fail invalid("Faltan las coordenadas del dibujo.") }
+}
+
+pub fn clip_points(body: str) -> Vec<Point> fails { lua.Error } {
+    if body.trim().ends_with(",") { fail invalid("Sobra la coma final del recorte.") }
+    let parts=arguments(body)
+    if parts.len()==4 {
+        let x1=clock_arg(parts,0)?
+        let y1=clock_arg(parts,1)?
+        let x2=clock_arg(parts,2)?
+        let y2=clock_arg(parts,3)?
+        let x=x1.min(x2)
+        let y=y1.min(y2)
+        let r=x1.max(x2)
+        let b=y1.max(y2)
+        return [Point { x:x,y:y,cmd:"m" },Point { x:x,y:b,cmd:"l" },Point { x:r,y:b,cmd:"l" },Point { x:r,y:y,cmd:"l" }]
+    }
+    if parts.len()==1 { return parse_path(parts[0])? }
+    if parts.len()!=2 { fail invalid("El recorte necesita cuatro coordenadas o un dibujo vectorial.") }
+    let scale = clock_arg(parts,0)?
+    if scale<1.0 || scale>30.0 || scale.floor()!=scale { fail invalid("La escala del recorte debe ser un entero del 1 al 30.") }
+    let ratio = std.f64.pow(2.0,1.0-scale)
+    let points=parse_path(parts[1])?
+    for p in mut points { p.x*=ratio; p.y*=ratio }
+    points
+}
+
+pub fn coords(path: str,fragment: bool=false) -> Vec<Point> fails { lua.Error } {
+    if path.contains("\\clip(") || path.contains("\\iclip(") {
+        let pos = path.find("clip(") ?? 0
+        let end = path.find_from(")",pos+5) ?? { fail invalid("Falta cerrar el recorte del dibujo.") }
+        return clip_points(path[pos+5..end])?
+    }
+    parse_path(path,fragment)?
+}
+
+pub fn bounds(points: Vec<Point>) -> Box {
+    if points.is_empty() { return Box {} }
+    let x = points[0].x
+    let y = points[0].y
+    let r = x
+    let b = y
+    for p in points {
+        x = x.min(p.x)
+        y = y.min(p.y)
+        r = r.max(p.x)
+        b = b.max(p.y)
+    }
+    Box { left: x, top: y, w: r-x, h: b-y }
+}
+
+pub fn add_point(mut s: str, cmd: str, x: f64, y: f64) {
+    if !cmd.is_empty() { s.push(cmd); s.push(" ") }
+    s.push(number(x))
+    s.push(" ")
+    s.push(number(y))
+    s.push(" ")
+}
+
+pub fn draw(points: Vec<Point>, dx: f64 = 0.0, dy: f64 = 0.0) -> str {
+    let s = ""
+    for p in points { add_point(mut s,p.cmd,p.x+dx,p.y+dy) }
+    s
+}
+
+pub fn as_text(s: str) -> Vec<lua.Value> { [lua.Value.from_str(s)] }
+
+pub fn vec_len(v: lua.Value) -> u64 {
+    if v is .Table(t) { return t.len() }
+    0
+}
+
+pub fn rotate_point(x: f64,y: f64,angle: f64) -> (f64,f64) {
+    let a = angle*0.017453292519943295
+    let c = std.f64.cos(a)
+    let s = std.f64.sin(a)
+    (x*c+y*s,y*c-x*s)
+}
+
+priv fn array(a: [lua.Value]) -> str fails { lua.Error } {
+    if a.len() < 2 { fail invalid("Falta la figura de shape.array.") }
+    numeric_option(a,2,"La cantidad de figuras de shape.array",2)?
+    let arrangement = string_arg(a,3)
+    if arrangement!="array" && arrangement!="radial" &&
+        arrangement!="radial1" && arrangement!="radial2" && arrangement!="radial3" {
+        numeric_option(a,3,"El ángulo de shape.array",2)?
+    }
+    numeric_option(a,4,"La separación de shape.array",5)?
+    let paths: Vec<Vec<Point>> = []
+    let boxes: Vec<Box> = []
+    let rotation = if a.len()>3 { num_at(a[3],1,arg(a,3)) } else { 0.0 }
+    let tilt = if a.len()>3 { num_at(a[3],2)-rotation } else { 0.0 }
+    let source = a[1]
+    let n = if source is .Table(_) { vec_len(source) } else { 1u64 }
+    if n == 0 || n > 4096 { fail invalid("Se esperaban de 1 a 4096 figuras.") }
+    let total: u64 = 0
+    for i in 0..n {
+        let path = if source is .Table(_) { text_at(source,i+1) } else { show_value(source) }
+        let points = coords(path)?
+        total += points.len()
+        if total > 131072 || points.is_empty() { fail invalid("Cantidad de puntos no válida en shape.array.") }
+        if tilt!=0.0 {
+            for p in mut points {
+                let (x,y) = rotate_point(p.x,p.y,tilt)
+                p.x=x
+                p.y=y
+            }
+        }
+        boxes.push(bounds(points))
+        paths.push(move points)
+    }
+    let columns=if a.len()>2 { num_at(a[2],1,arg(a,2,6.0)) } else { 6.0 }
+    let rows=if a.len()>2 && a[2] is .Table(_) { num_at(a[2],2,columns) } else { 1.0 }
+    if columns<0.0 || rows<0.0 {
+        fail invalid("La cantidad de figuras de shape.array no puede ser negativa. Recibido ${number(columns.min(rows))}.")
+    }
+    let nx=bound(columns)?
+    let ny=bound(rows)?
+    if nx*ny > 65536 { fail invalid("Demasiadas figuras en shape.array.") }
+    let mode = arrangement
+    let radial = mode.starts_with("radial")
+    let dx = if a.len() > 4 { num_at(a[4],1,arg(a,4)) } else { 0.0 }
+    let dy = if a.len() > 4 { num_at(a[4],2,dx) } else { 0.0 }
+    let arc = if a.len() > 4 { num_at(a[4],3,360.0) } else { 360.0 }
+    let start = if a.len() > 4 { num_at(a[4],4) } else { 0.0 }
+    let gap = if a.len() > 4 { num_at(a[4],5) } else { 0.0 }
+    let out = ""
+    total = 0
+    let top = 0.0
+    let width: f64 = 0.0
+    if mode=="array" && nx>0 {
+        for i in 0..ny {
+            width=width.max(nx.to_f64()*boxes[i%n].w+(nx-1).to_f64()*dx)
+        }
+    }
+    let outer = if radial { nx } else if mode=="array" { ny } else { 1u64 }
+    let inner = if radial { ny } else { nx }
+    for k in 0..outer {
+        let left = if mode=="array" && nx>0 {
+            0.5*(width-nx.to_f64()*boxes[k%n].w-(nx-1).to_f64()*dx)
+        } else { 0.0 }
+        let height: f64 = 0.0
+        let t = if outer <= 1 { 0.0 } else { k.to_f64()/(outer-1).to_f64() }
+        let angle = if radial {
+            start+arc*(if arc.abs()==360.0 { k.to_f64()/outer.to_f64() } else { t })
+        } else { rotation }
+        for j in 0..inner {
+            let idx = if mode=="radial3" || mode=="array" { k%n } else { j%n }
+            let b = boxes[idx]
+            total += paths[idx].len()
+            if total > 131072 { fail invalid("Demasiados puntos en shape.array.") }
+            for p in paths[idx] {
+                let x = p.x-b.left+left
+                let y = p.y-b.top
+                if mode == "array" { y+=top }
+                else {
+                    let r = if radial { between(dx,dy,t) } else { 0.0 }
+                    let (u,v) = rotate_point(x+r,y-b.h/2.0,angle)
+                    x = u
+                    y = v
+                }
+                add_point(mut out,p.cmd,x,y)
+            }
+            left += b.w+if radial { gap } else { dx }
+            height = height.max(b.h)
+        }
+        top += height+dy
+    }
+    if mode == "array" { return out }
+    let rotated = coords(out)?
+    let extents = bounds(rotated)
+    draw(rotated,-extents.left,-extents.top)
+}
+
+pub fn reversed(points: Vec<Point>) -> str fails { lua.Error } {
+    let result = ""
+    let i: u64 = 0
+    let start: u64 = 0
+    let ends: Vec<u64> = []
+    let cubic = false
+    while i < points.len() {
+        let p = points[i]
+        if i == 0 || p.cmd == "m" || p.cmd == "n" {
+            start = i
+            cubic = false
+            i += 1
+        } else {
+            if !p.cmd.is_empty() { cubic = p.cmd == "b" }
+            i += if cubic { 3 } else { 1 }
+            if i > points.len() { fail invalid("Faltan puntos para invertir la curva.") }
+            ends.push(i-1)
+        }
+        if i == points.len() || points[i].cmd == "m" || points[i].cmd == "n" {
+            add_point(mut result,"m",points[i-1].x,points[i-1].y)
+            while !ends.is_empty() {
+                let last = ends.pop() ?? start
+                let prev = if ends.is_empty() { start } else { ends[ends.len()-1] }
+                if last-prev == 3 {
+                    add_point(mut result,"b",points[last-1].x,points[last-1].y)
+                    add_point(mut result,"",points[last-2].x,points[last-2].y)
+                    add_point(mut result,"",points[prev].x,points[prev].y)
+                } else { add_point(mut result,"l",points[prev].x,points[prev].y) }
+            }
+        }
+    }
+    result
+}
+
+pub fn geometry(key: str, a: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+    if key == "array" { return as_text(array(a)?) }
+    if a.len()<2 || a[1].to_str().is_none() { fail invalid("shape.$key necesita un dibujo ASS.") }
+    let input = string_arg(a,1)
+    let points = coords(input,true)?
+    let b = bounds(points)
+    if key == "width" { return [.Num(b.w)] }
+    if key == "height" { return [.Num(b.h)] }
+    if key == "info" { return [.Num(b.left),.Num(b.top),.Num(b.w),.Num(b.h),.Num(points.len().to_f64())] }
+    let x = arg(a,2)
+    let y = arg(a,3)
+    let cx = b.left+b.w*0.5
+    let cy = b.top+b.h*0.5
+    if key == "divide" || key == "clip_shape" {
+        let list: Vec<lua.Entry> = []
+        let path = ""
+        for p in points {
+            if p.cmd == "m" && !path.is_empty() {
+                push_val(mut list,lua.Value.from_str(path))
+                path = ""
+            }
+            if key == "clip_shape" {
+                add_point(mut path,p.cmd,p.x+x-cx,p.y+y-cy)
+            } else { add_point(mut path,p.cmd,p.x,p.y) }
+        }
+        if !path.is_empty() { push_val(mut list,lua.Value.from_str(path)) }
+        if key == "divide" { return [.Table(move list)] }
+        if list.is_empty() { return as_text("") }
+        let j = bound(arg(a,4,1.0).max(1.0),100000)?
+        let fragment = show_value(list[(j-1)%list.len()].value)
+        return as_text("\\clip($fragment)")
+    }
+    if key == "displace" { return as_text(displaced(a,points,b)?) }
+    if key == "oblique" { return as_text(oblique(a,points,b)?) }
+    if key == "ratio" || key == "size" { return as_text(resized(key,a,points,b)?) }
+    if key == "reflect" { return as_text(reflected(a,points,b)?) }
+    let out = ""
+    if key == "to_bezier" { return as_text(to_bezier(points)) }
+    if key == "linear" {
+        numeric_option(a,2,"El paso de shape.to_line")?
+        if x<=0.0 { fail invalid("El paso de shape.to_line debe ser mayor que cero.") }
+        return as_text(draw(flatten(points,x,.Curves)?))
+    }
+    if key == "round" || key == "ASSDraw3" {
+        numeric_option(a,2,"La precisión de shape.$key")?
+        let digits=arg(a,2,if key=="round" { 0.0 } else { 2.0 })
+        if digits< -9.0 || digits>9.0 || digits.floor()!=digits {
+            fail invalid("La precisión de shape.$key debe ser un entero entre -9 y 9.")
+        }
+        let factor=std.f64.pow(10.0,digits)
+        for p in points {
+            if !p.cmd.is_empty() { out.push(p.cmd); out.push(" ") }
+            for v in [p.x,p.y] {
+                let n=(v*factor+0.5).floor()/factor
+                if n==0.0 { out.push("0") }
+                else { std.text.push_f64_trimmed(mut out,n,digits.max(0.0).to_u8()) }
+                out.push(" ")
+            }
+        }
+        return as_text(out)
+    }
+    if key == "points" {
+        let data: Vec<lua.Entry> = []
+        if points.len()>32768 { fail invalid("Más de 32 768 puntos en la figura.") }
+        for p in points {
+            let row: Vec<lua.Entry> = []
+            put_num(mut row,"x",p.x)
+            put_num(mut row,"y",p.y)
+            push_val(mut data,.Table(move row))
+        }
+        return [.Table(move data)]
+    }
+    if key == "rotate" {
+        numeric_option(a,2,"El ángulo de shape.rotate")?
+        let center = string_arg(a,3) == "center"
+        if !center { numeric_option(a,3,"El centro X de shape.rotate")? }
+        numeric_option(a,4,"El centro Y de shape.rotate")?
+        let ox = if center { cx } else { y }
+        let oy = if center { cy } else { arg(a,4) }
+        for p in points {
+            let (dx,dy) = rotate_point(p.x-ox,p.y-oy,x)
+            add_point(mut out,p.cmd,dx+ox,dy+oy)
+        }
+    } else if key == "reverse" {
+        return as_text(reversed(points)?)
+    } else {
+        return as_text(draw(points))
+    }
+    as_text(out)
+}
+
+pub fn rectangle(x: f64,y: f64,w: f64,h: f64) -> str {
+    "\\clip(${number(x)},${number(y)},${number(x+w)},${number(y+h)})"
+}
+
+pub fn edge_clip(a: [lua.Value]) -> str fails { lua.Error } {
+    if a.len()!=13 { fail invalid("Faltan los datos del recorte en tag.edge_clip.") }
+    let mode=string_arg(a,1)
+    if mode!="open" && mode!="both" && mode!="flash" {
+        fail invalid("El modo de tag.edge_clip debe ser \"open\", \"both\" o \"flash\".")
+    }
+    let delay=expect_number(a[2],"La duración de tag.edge_clip")?
+    let margin=expect_number(a[3],"El margen de tag.edge_clip")?
+    if delay<=0.0 { fail invalid("La duración de tag.edge_clip debe ser mayor que 0.") }
+    if margin<0.0 { fail invalid("El margen de tag.edge_clip debe ser mayor o igual a 0.") }
+    let duration=expect_number(a[4],"La duración del evento")?
+    if duration<=0.0 { return "" }
+    let x=arg(a,5)
+    let y=arg(a,6)
+    let w=arg(a,7)
+    let h=arg(a,8)
+    let vertical=arg(a,9)==1.0
+    let edge=arg(a,10)
+    let offset=arg(a,11)
+    let length=arg(a,12)
+    let slit=if vertical { rectangle(x+edge*w,y+offset,0.0,length) }
+             else { rectangle(x+offset,y+edge*h,length,0.0) }
+    let full=rectangle(x-margin,y,w+2.0*margin,h)
+    if mode=="open" && delay>=duration-0.000001 { return "$slit\\t($full)" }
+    let span=delay.min(if mode=="open" { duration } else { duration/2.0 })
+    let stop=number(span)
+    let tags="$slit\\t(0,$stop,$full)"
+    if mode=="open" { return tags }
+    let target=if mode=="both" { slit.clone() } else { full.clone() }
+    if mode=="flash" { tags.push("\\t($stop,$stop,$slit)") }
+    tags.push("\\t(${number(duration-span)},${number(duration)},$target)")
+    tags
+}
+
+pub fn clip(a: [lua.Value]) -> str fails { lua.Error } {
+    let labels=["La posición X","La posición Y","El ancho","El alto","El modo"]
+    for i in 0..labels.len() {
+        numeric_option(a,i+4,"${labels[i]} de tag.clip")?
+    }
+    let rows=arg(a,2).max(1.0)
+    let cols=arg(a,3).max(1.0)
+    let index=arg(a,1)-1.0
+    let j=index-(index/(rows*cols)).floor()*rows*cols
+    let mode=arg(a,8,79.0)
+    let d=arg(a,9)
+    let w=(arg(a,6)+2.0*d)/cols
+    let h=(arg(a,7)+2.0*d)/rows
+    if w<0.0 || h<0.0 { fail invalid("El ancho y el alto del recorte no pueden ser negativos.") }
+    let vertical=mode==17.0 || mode==71.0 || mode==39.0 || mode==93.0
+    if !vertical && mode!=13.0 && mode!=31.0 && mode!=79.0 && mode!=97.0 {
+        fail invalid("Usa 13, 17, 31, 39, 71, 79, 93 o 97 como dirección de tag.clip.")
+    }
+    let col=if vertical { (j/rows).floor() } else { j-(j/cols).floor()*cols }
+    let row=if vertical { j-(j/rows).floor()*rows } else { (j/cols).floor() }
+    if mode==31.0 || mode==39.0 || mode==93.0 || mode==97.0 { col=cols-col-1.0 }
+    if mode==13.0 || mode==31.0 || mode==17.0 || mode==39.0 { row=rows-row-1.0 }
+    let x=arg(a,4)-d+w*col
+    let y=arg(a,5)-d+h*row
+    if a.len()<12 || a[11] is .Nil { return rectangle(x,y,w,h) }
+    let moves=a[11]
+    let n=vec_len(moves)/2
+    if n==0 { fail invalid("Indica al menos un par X, Y en la lista de desplazamientos de tag.clip.") }
+    if n>8192 { fail invalid("Demasiados desplazamientos de recorte.") }
+    let start=0.0
+    let stop=arg(a,10)
+    if vec_len(moves)%2==1 {
+        let time=at(moves,2*n+1) ?? lua.Value.Nil
+        if vec_len(time)!=2 { fail invalid("En tag.clip usa pares X, Y y, al final, {inicio, fin} si quieres fijar el intervalo.") }
+        start=expect_number(at(time,1) ?? lua.Value.Nil,"El inicio del movimiento de tag.clip")?
+        stop=ordered_stop(start,expect_number(at(time,2) ?? lua.Value.Nil,"El fin del movimiento de tag.clip")?)
+        if start>stop { fail invalid("El inicio del movimiento de tag.clip es posterior al fin.") }
+    }
+    let result=""
+    let step=(stop-start)/(n-1).to_f64().max(1.0)
+    for i in 0..n {
+        let dx=expect_number(at(moves,i*2+1) ?? lua.Value.Nil,"El desplazamiento X del punto ${i+1} de tag.clip")?
+        let dy=expect_number(at(moves,i*2+2) ?? lua.Value.Nil,"El desplazamiento Y del punto ${i+1} de tag.clip")?
+        let box=rectangle(x+dx,y+dy,w,h)
+        if i==0 { result.push(box) }
+        else {
+            let t=start+step*(i-1).to_f64()
+            result.push(transform(t,t+step,1.0,box))
+        }
+    }
+    result
+}
+
+priv fn close_spline(mut points: Vec<Point>) fails { lua.Error } {
+    let i=points.len()
+    while i>0 && points[i-1].cmd!="s" { i-=1 }
+    if i<2 || i+1>points.len() { fail invalid("No hay suficientes puntos para cerrar la curva.") }
+    if points.len()+3>131072 { fail invalid("El dibujo supera 131 072 puntos.") }
+    for k in i-2..i+1 {
+        let p = Point { x:points[k].x,y:points[k].y }
+        points.push(p)
+    }
+}
+
+priv fn knot(a: Point,b: Point,c: Point) -> Point {
+    Point { x:(a.x+4.0*b.x+c.x)/6.0,y:(a.y+4.0*b.y+c.y)/6.0 }
+}
+
+priv fn convert_splines(points: Vec<Point>) -> Vec<Point> fails { lua.Error } {
+    let out: Vec<Point> = []
+    let i:u64=0
+    while i<points.len() {
+        if points[i].cmd!="s" {
+            out.push(points[i].clone())
+            i+=1
+            continue
+        }
+        let end=i+1
+        while end<points.len() && (points[end].cmd.is_empty() || points[end].cmd=="p") { end+=1 }
+        if out.is_empty() || end-i<3 { fail invalid("Una curva \"s\" necesita un origen y tres puntos.") }
+        let start=knot(points[i-1],points[i],points[i+1])
+        let last=out.len()-1
+        if out[last].cmd=="m" || out[last].cmd=="n" {
+            out[last].x=start.x
+            out[last].y=start.y
+        }
+        for k in i..end-2 {
+            if out.len()+3>131072 { fail invalid("El dibujo supera 131 072 puntos.") }
+            let b=points[k]
+            let c=points[k+1]
+            out.push(Point { x:(2.0*b.x+c.x)/3.0,y:(2.0*b.y+c.y)/3.0,cmd:"b" })
+            out.push(Point { x:(b.x+2.0*c.x)/3.0,y:(b.y+2.0*c.y)/3.0 })
+            out.push(knot(b,c,points[k+2]))
+        }
+        i=end
+    }
+    out
+}

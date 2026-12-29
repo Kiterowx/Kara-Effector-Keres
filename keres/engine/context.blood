@@ -1,0 +1,197 @@
+namespace kite
+
+pub fn put_text(mut t: Vec<lua.Entry>, key: str, s: str) {
+    t.push(lua.Entry { key: lua.Value.from_str(key), value: lua.Value.from_str(s) })
+}
+
+pub fn put_num(mut t: Vec<lua.Entry>, key: str, x: f64) {
+    t.push(lua.Entry { key: lua.Value.from_str(key), value: .Num(x) })
+}
+
+pub fn put(mut t: Vec<lua.Entry>, key: str, move v: lua.Value) {
+    t.push(lua.Entry { key: lua.Value.from_str(key), value: move v })
+}
+
+pub fn push_val(mut t: Vec<lua.Entry>, move v: lua.Value) {
+    let index = t.len()+1
+    t.push(lua.Entry { key: .Num(index.to_f64()), value: move v })
+}
+
+pub fn at(table: lua.Value, i: u64) -> Option<view lua.Value> {
+    if table is .Table(entries) {
+        if i > 0 && i <= entries.len() && entries[i-1].key.as_num() == .Some(i.to_f64()) {
+            return .Some(entries[i-1].value)
+        }
+        for k in 0..entries.len() {
+            if entries[k].key.as_num() == .Some(i.to_f64()) { return .Some(entries[k].value) }
+        }
+    }
+    .None
+}
+
+pub fn numeric(v: lua.Value, fallback: f64 = 0.0) -> f64 {
+    if v is .Num(x) { return x }
+    if v.to_str() is .Some(t) { return std.num.parse_f64(t) ?? fallback }
+    fallback
+}
+
+pub fn num_at(v: lua.Value, i: u64, fallback: f64 = 0.0) -> f64 {
+    if at(v,i) is .Some(x) { numeric(x,fallback) } else { fallback }
+}
+
+pub fn show_value(v: lua.Value) -> str {
+    if v is .Num(x) { return number(x) }
+    if v is .Bool(b) { return if b { "true" } else { "false" } }
+    v.to_str() ?? ""
+}
+
+pub fn text_at(v: lua.Value, i: u64) -> str {
+    if at(v,i) is .Some(x) { show_value(x) } else { "" }
+}
+
+pub fn Unit.fields(u: Unit) -> Vec<lua.Entry> {
+    let t: Vec<lua.Entry> = []
+    put_text(mut t,"text",u.text)
+    put_text(mut t,"text_stripped",u.text)
+    put_text(mut t,"tags",u.tags)
+    put_text(mut t,"tag",u.kind)
+    put_text(mut t,"ruby",u.ruby)
+    if u.reading!=0 {
+        put(mut t,"isfuri",.Bool(true))
+        put(mut t,"isbreak",.Bool(u.reading>1))
+        put(mut t,"spillback",.Bool(u.reading==3))
+        put_num(mut t,"kdur",u.dur()/10.0)
+        put_num(mut t,"syl_index",(u.syl+1).to_f64())
+    }
+    put_num(mut t,"left",u.left)
+    put_num(mut t,"right",u.left+u.width)
+    put_num(mut t,"top",u.top)
+    put_num(mut t,"bottom",u.top+u.height)
+    put_num(mut t,"center",u.cx())
+    put_num(mut t,"middle",u.cy())
+    put_num(mut t,"width",u.width)
+    put_num(mut t,"widtht",u.width+u.pre+u.post)
+    put_num(mut t,"height",u.height)
+    put_num(mut t,"start_time",u.start)
+    put_num(mut t,"end_time",u.stop)
+    put_num(mut t,"mid_time",u.start+u.dur()/2.0)
+    put_num(mut t,"dur",u.dur())
+    put_num(mut t,"duration",u.dur())
+    put_num(mut t,"i",u.i.to_f64())
+    put_num(mut t,"ii",u.i.to_f64())
+    put_num(mut t,"n",u.n.to_f64())
+    put_num(mut t,"si",u.si.to_f64())
+    put_num(mut t,"sn",u.sn.to_f64())
+    put_num(mut t,"wi",u.wi.to_f64())
+    put_num(mut t,"wn",u.wn.to_f64())
+    put_num(mut t,"prespacewidth",u.pre)
+    put_num(mut t,"postspacewidth",u.post)
+    t
+}
+
+priv fn unit_list(items: Vec<Unit>) -> lua.Value {
+    let t: Vec<lua.Entry> = []
+    for u in items { push_val(mut t,.Table(u.fields())) }
+    put_num(mut t,"n",items.len().to_f64())
+    .Table(move t)
+}
+
+priv fn palette(mut t: Vec<lua.Entry>, colors: Vec<str>) {
+    let a = ""
+    let c = ""
+    for k in 0..colors.len() {
+        let i = if colors.len() == 3 && k > 0 { k+2 } else { k+1 }
+        let col = color_tag(colors[k])
+        let alpha = alpha_tag(colors[k])
+        put_text(mut t,"color$i",col)
+        put_text(mut t,"alpha$i",alpha)
+        a.push("\\${i}a$alpha")
+        c.push("\\${i}c$col")
+    }
+    put_text(mut t,"color",c)
+    put_text(mut t,"alpha",common_alpha(colors) ?? a)
+    put_text(mut t,"alpha0","\\alpha&HFF&")
+}
+
+pub fn ordinal(l: Line,index: u64) -> u64 {
+    if l.ordinal == 0 { index } else { l.ordinal }
+}
+
+pub fn line_value(job: Job, l: Line, d: Layout, index: u64) -> lua.Value {
+    line_data(job,l,d,index,"",d.syls)
+}
+
+priv fn line_data(job: Job,l: Line,d: Layout,index: u64,template: str,units: Vec<Unit>) -> lua.Value {
+    let u = d.full.clone()
+    u.i = index
+    u.n = job.lines.len()
+    u.start = l.start.to_f64()
+    u.stop = l.stop.to_f64()
+    let t = u.fields()
+    put_text(mut t,"raw",l.text)
+    let widths: Vec<lua.Entry> = []
+    for letter in d.advances.keys() { put_num(mut widths,letter,d.advances.get_cloned(letter) ?? 0.0) }
+    put(mut t,"advances",.Table(move widths))
+    if !l.kerning.is_empty() {
+        let pairs: Vec<lua.Entry> = []
+        for item in l.kerning { put_num(mut pairs,item.pair,item.delta) }
+        put(mut t,"kerning",.Table(move pairs))
+    }
+    put_text(mut t,"style",l.style)
+    put_text(mut t,"actor",l.actor)
+    put_text(mut t,"effect",l.effect)
+    put_text(mut t,"fontname",l.font)
+    put(mut t,"bold",.Bool(l.bold))
+    put(mut t,"italic",.Bool(l.italic))
+    put(mut t,"underline",.Bool(l.underline))
+    put(mut t,"strikeout",.Bool(l.strikeout))
+    put_num(mut t,"fontsize",l.size)
+    put_num(mut t,"align",d.align.to_f64())
+    put_num(mut t,"index",ordinal(l,index).to_f64())
+    put_num(mut t,"descent",l.descent)
+    put_num(mut t,"scale_x",l.sx)
+    put_num(mut t,"scale_y",l.sy)
+    put_num(mut t,"spacing",l.spacing)
+    put_num(mut t,"angle",l.angle)
+    put_num(mut t,"outline",l.outline)
+    put_num(mut t,"shadow",l.shadow)
+    put_num(mut t,"layer",l.layer.to_f64())
+    put_num(mut t,"margin_l",l.margins[0])
+    put_num(mut t,"margin_r",l.margins[1])
+    put_num(mut t,"margin_t",l.margins[2])
+    put_num(mut t,"margin_b",l.margins[2])
+    put_num(mut t,"margin_v",l.margins[2])
+    let pre = if l.pre is .Some(v) { v }
+        else if index > 1 && index <= job.lines.len() && job.lines[index-2].style == l.style { l.start-job.lines[index-2].stop }
+        else { 0 }
+    put_num(mut t,"pretime",pre.to_f64())
+    let post = if l.post is .Some(v) { v }
+        else if index < job.lines.len() && job.lines[index].style == l.style { job.lines[index].start-l.stop }
+        else { 0 }
+    put_num(mut t,"posttime",post.to_f64())
+    palette(mut t,l.colors)
+    put(mut t,"kara",if template == "Syl" { unit_list(units) } else { unit_list(d.syls) })
+    put(mut t,"furi",if template=="Furi" { unit_list(units) } else { unit_list(d.ruby) })
+    if template == "Syl Multi" { put(mut t,"sylmulti",unit_list(units)) }
+    put(mut t,"char",if template.ends_with("Char") { unit_list(units) } else { unit_list(d.chars) })
+    put(mut t,"word",if template.ends_with("Word") { unit_list(units) } else { unit_list(d.words) })
+    .Table(move t)
+}
+
+pub fn bind_line(mut vm: lua.Vm, job: Job, fx: Effect, l: Line, d: Layout, out: Output, units: Vec<Unit>) needs { lua.Host } fails { lua.Error } {
+    vm.set_global("line",line_data(job,l,d,out.source,fx.template,units))?
+    let chars = d.chars.len()
+    if fx.noblank {
+        for ch in d.chars { if ch.blank() { chars -= 1 } }
+    }
+    vm.set_global("_char_count",.Num(chars.to_f64()))?
+    let text: Vec<lua.Entry> = []
+    let shape: Vec<lua.Entry> = []
+    palette(mut text,job.colors)
+    palette(mut shape,fx.colors)
+    put_text(mut text,"style",out.text_style)
+    put_text(mut shape,"style",out.shape_style)
+    vm.set_global("_textstyle",.Table(move text))?
+    vm.set_global("_shapestyle",.Table(move shape))?
+    let _ = vm.call_with_host("_line",[])?
+}

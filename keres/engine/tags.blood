@@ -1,0 +1,865 @@
+namespace kite
+
+pub struct TagScope {
+    pub sx: f64
+    pub sy: f64
+    pub size: f64
+    pub angle: f64
+    pub outline: f64
+    pub shadow: f64
+    pub spacing: f64
+    pub text: Vec<str>
+    pub shape: Vec<str>
+    pub frame: f64
+    pub ratio: f64
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub duration: f64 = 0.0
+    pub offset: f64 = 0.0
+    pub unit_time: f64 = 0.0
+    pub step: f64 = 0.0
+    pub line_step: f64 = 0.0
+    pub begin: f64 = 0.0
+    pub end: f64 = 1.0
+}
+
+pub fn tag_scope(l: Line,job: Job,fx: Effect) -> TagScope {
+    TagScope {
+        sx: l.sx, sy: l.sy, size: l.size, angle: l.angle, outline: l.outline, shadow: l.shadow, spacing: l.spacing,
+        text: job.colors.clone(), shape: fx.colors.clone(), frame: job.frame, ratio: job.width/1280.0,
+    }
+}
+
+pub fn closing(s: str, start: u64) -> u64 fails { lua.Error } {
+    let opener = s.byte(start)
+    let closer: u8 = if opener == '(' { ')' } else if opener == '[' { ']' } else { '}' }
+    let i = start+1
+    let depth: u64 = 1
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == opener { depth += 1 }
+        if b == closer {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+        i += 1
+    }
+    fail invalid("Falta cerrar un paréntesis o corchete de las etiquetas.")
+}
+
+pub fn arguments(s: str) -> Vec<str> {
+    let args: Vec<str> = []
+    let depth: u64 = 0
+    let start: u64 = 0
+    let quoted: u8 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if quoted != 0 {
+            if c == quoted && (i == 0 || s.byte(i-1) != '\\') { quoted = 0 }
+        } else if c == '"' || c == '\'' { quoted = c }
+        else if c == '(' || c == '[' || c == '{' { depth += 1 }
+        else if c == ')' || c == ']' || c == '}' { if depth > 0 { depth -= 1 } }
+        else if c == ',' && depth == 0 {
+            args.push(s[start..i].trim())
+            start = i+1
+        }
+    }
+    if start < s.len() { args.push(s[start..s.len()].trim()) }
+    args
+}
+
+pub fn Program.eval_tag(mut p: Program,code: str) -> lua.Value needs { lua.Host } fails { lua.Error } {
+    if code.is_empty() { return .Nil }
+    if code.contains("table: 0x") { fail invalid("Se recibió una tabla en la etiqueta. Elige uno de sus elementos con un índice.") }
+    if code.contains("function: 0x") { fail invalid("Se recibió una función en la etiqueta. Llama a la función con paréntesis.") }
+    if (try std.num.parse_f64(code)) is .Ok(v) { return .Num(v) }
+    let name = p.tag_cache.get_cloned(code) ?? ""
+    if name.is_empty() {
+        let n = p.tag_cache.len()
+        if n > 4096 { fail invalid("Más de 4096 expresiones distintas en una fase.") }
+        name = "_value$n"
+        let chunk = "function $name() return (${expr(code)}) end"
+        let vm = p.take_vm()?
+        try { let _ = vm.eval(chunk)? } catch {
+            lua.Error { message, .. } => fail invalid("${excerpt(code)}\n${syntax_reason(message)}"),
+        }
+        p.vm = .Some(move vm)
+        p.tag_cache.insert(code.clone(),name.clone())
+    }
+    try { p.call(name,[])? } catch {
+        lua.Error { message, .. } => fail invalid("Error al evaluar ${excerpt(code)}\n${translated_error(message)}"),
+    }
+}
+
+priv fn tag_value(ctx: TagScope,s: str) -> Option<str> {
+    if s.len() == 3 && (s.starts_with("TC") || s.starts_with("TA") || s.starts_with("SC") || s.starts_with("SA")) &&
+        s.byte(2) >= '1' && s.byte(2) <= '4' {
+        let k = (s.byte(2)-'1').to_u64()
+        let value = if s.byte(0) == 'S' && k != 1 {
+            ctx.shape[if k > 0 { k-1 } else { 0 }].clone()
+        } else { ctx.text[k].clone() }
+        return .Some(if s.byte(1) == 'A' { alpha_tag(value) } else { color_tag(value) })
+    }
+    if s.starts_with("&H") && s.ends_with("&") && (s.len() == 5 || s.len() == 9) {
+        for i in 2u64..s.len()-1 { if !is_hex(s.byte(i)) { return .None } }
+        return .Some(s.clone())
+    }
+    if s.starts_with("#") && s.len() == 7 {
+        for k in 1u64..7 { if !is_hex(s.byte(k)) { return .None } }
+        return .Some("&H${s[5..7]}${s[3..5]}${s[1..3]}&")
+    }
+    .None
+}
+
+priv fn tag_decimal(name: str,v: f64) -> str {
+    if name!="fr" && name!="frx" && name!="fry" && name!="frz" && name!="fax" && name!="fay" && name!="org" { return number(v) }
+    if v.abs()<0.00005 { return "0" }
+    let s = ""
+    std.text.push_f64_trimmed(mut s,v,4)
+    s
+}
+
+priv fn Program.parameter(mut p: Program,ctx: TagScope,s: str,name: str) -> str needs { lua.Host } fails { lua.Error } {
+    if p.vm.is_none() {
+        if !p.constants.is_empty() {
+            let key=if s.starts_with("(") && s.ends_with(")") { s[1..s.len()-1].trim() } else { s.clone() }
+            if p.constants.get_cloned(key) is .Some(n) && tag_value(ctx,key).is_none() { return tag_decimal(name,n) }
+        }
+        if s=="fx.dur" { return number(ctx.duration) }
+        if s.starts_with("fx.dur * ") && (try std.num.parse_f64(s[9..s.len()])) is .Ok(k) && k.is_finite() {
+            return number(ctx.duration*k)
+        }
+    }
+    if s.starts_with("(") && s.ends_with(")") {
+        let inner = s[1..s.len()-1].trim()
+        if tag_value(ctx,inner) is .Some(color) { return color }
+    }
+    if tag_value(ctx,s) is .Some(color) { return color }
+    if s.starts_with("#") || s.starts_with("&H") || s.starts_with("&h") {
+        if s.starts_with("&h") {
+            if tag_value(ctx,"&H${s[2..s.len()]}") is .Some(color) { return color }
+        }
+        if name == "alpha" || name.ends_with("a") {
+            fail invalid("El alfa de \\$name debe estar entre 0 y 255 o tener el formato &HAA&. Recibido ${excerpt(s)}.")
+        }
+        fail invalid("El color de \\$name debe tener el formato #RRGGBB o &HBBGGRR&. Recibido ${excerpt(s)}.")
+    }
+    if s.starts_with("m ") || s.starts_with("n ") { return s.clone() }
+    if s.is_empty() || s == "~" { return "" }
+    if (try std.num.parse_f64(s)) is .Ok(n) {
+        if !n.is_finite() { fail invalid("La etiqueta $name contiene un valor no finito.") }
+        return tag_decimal(name,n)
+    }
+    if s.ends_with("r") || s.ends_with("f") || s.ends_with("m") {
+        let k = s.len()-1
+        if (try std.num.parse_f64(s[0..k])) is .Ok(n) {
+            let m = if s.ends_with("r") { ctx.ratio } else if s.ends_with("f") { ctx.frame } else { ctx.step }
+            return tag_decimal(name,n*m)
+        }
+    }
+    let code = if name.ends_with("c") && s.starts_with("R(") { "color.random${s[1..s.len()]}" } else { s.clone() }
+    let value = p.eval_tag(code)?
+    if value is .Num(v) && !v.is_finite() { fail invalid("La etiqueta $name generó un valor no finito.") }
+    if value is .Bool(b) { fail invalid("Se esperaba un valor para \\$name y se recibió $b.") }
+    let text = if value is .Num(v) { tag_decimal(name,v) } else { show_value(value) }
+    if tag_value(ctx,text) is .Some(color) { return color }
+    if text.is_empty() && !s.is_empty() { fail invalid("La expresión $s no devolvió un valor para $name.") }
+    text
+}
+
+priv fn default_tag(ctx: TagScope,name: str) -> str {
+    if name.len() == 2 && name.byte(0) >= '1' && name.byte(0) <= '4' {
+        let k = (name.byte(0)-'1').to_u64()
+        if name.ends_with("c") { return color_tag(ctx.text[k]) }
+        if name.ends_with("a") { return alpha_tag(ctx.text[k]) }
+    }
+    match name {
+        "alpha" => "&H00&",
+        "c" => color_tag(ctx.text[0]),
+        "fs" => number(ctx.size),
+        "fsc" | "fscx" => number(ctx.sx),
+        "fscy" => number(ctx.sy),
+        "fsp" => number(ctx.spacing),
+        "fr" | "frz" => number(ctx.angle),
+        "bord" | "xbord" | "ybord" => number(ctx.outline),
+        "shad" | "xshad" | "yshad" => number(ctx.shadow),
+        _ => "0",
+    }
+}
+
+priv fn channels(name: str) -> Vec<str> {
+    if name.len() >= 3 && (name.ends_with("c") || name.ends_with("a")) && digit(name.byte(0)) {
+        let tags: Vec<str> = []
+        for i in 0..name.len()-1 {
+            if name.byte(i) >= '1' && name.byte(i) <= '4' {
+                tags.push("${name[i..i+1]}${name[name.len()-1..name.len()]}")
+            }
+        }
+        return tags
+    }
+    match name {
+        "bs" | "bss" => ["bord","shad"],
+        "frxy" => ["frx","fry"],
+        "frxz" => ["frx","frz"],
+        "fryz" => ["fry","frz"],
+        "frxyz" => ["frx","fry","frz"],
+        "faxy" => ["fax","fay"],
+        "fscxy" | "fscxyi" => ["fscx","fscy"],
+        "xybord" => ["xbord","ybord"],
+        "xyshad" => ["xshad","yshad"],
+        _ => [name.clone()],
+    }
+}
+
+priv fn valid_scalar(name: str) -> bool {
+    if name.len() == 2 && name.byte(0) >= '1' && name.byte(0) <= '4' && (name.ends_with("c") || name.ends_with("a")) { return true }
+    match name {
+        "a" | "an" | "alpha" | "b" | "be" | "blur" | "bord" | "c" | "fax" | "fay" | "fe" |
+        "fr" | "frx" | "fry" | "frz" | "fs" | "fscx" | "fscy" | "fsp" | "i" | "k" | "K" |
+        "kf" | "ko" | "kt" | "p" | "pbo" | "q" | "s" | "shad" | "u" | "xbord" | "xshad" |
+        "ybord" | "yshad" | "z" | "frs" | "fsvp" | "fsh" | "fsv" => true,
+        _ => false,
+    }
+}
+
+priv fn tag_number(name: str,text: str) -> f64 fails { lua.Error } {
+    let n = std.num.parse_f64(text) ?? std.f64.NAN
+    if !n.is_finite() || n.abs() > 2147483647.0 {
+        fail invalid("Se esperaba un número finito para \\$name. Recibido \"${excerpt(text)}\".")
+    }
+    n
+}
+
+priv fn validate_series(list: lua.Value,tag: str,expr: str) fails { lua.Error } {
+    let n=vec_len(list)
+    let alpha=tag=="alpha" || tag.len()==2 && tag.ends_with("a")
+    let count=if expr.contains(",") { arguments(expr[1..expr.len()-1]).len() } else { 0u64 }
+    let limit=if n<count { count } else { n }
+    for i in 1u64..limit+1 {
+        let item=at(list,i) ?? lua.Value.Nil
+        let missing=item is .Nil
+        let range=alpha && item is .Num(x) && (x<0.0 || x>255.0)
+        if missing || range {
+            let names=arguments(expr[1..expr.len()-1])
+            let value=if i<=names.len() { " (${excerpt(names[i-1],40)})" } else { "" }
+            if missing { fail invalid("Falta el valor $i$value de la interpolación de \\$tag (nil).") }
+            fail invalid("El alfa $i$value de \\$tag debe estar entre 0 y 255. Recibido ${show_value(item)}.")
+        }
+    }
+    if n<2 { fail invalid("La interpolación de \\$tag requiere al menos dos valores. Revisa los nombres de las variables.") }
+}
+
+priv fn ass_value(ctx: TagScope,name: str,text: str,relative: bool,source: str="") -> str fails { lua.Error } {
+    if text.is_empty() { return default_tag(ctx,name) }
+    let color = name=="c" || name.len()==2 && name.ends_with("c")
+    let alpha = name=="alpha" || name.len()==2 && name.ends_with("a")
+    if color {
+        if text.starts_with("&H") && text.len()==9 && text.ends_with("&") {
+            for i in 2u64..8 {
+                if !is_hex(text.byte(i)) { fail invalid("El color de \\$name contiene caracteres no hexadecimales.") }
+            }
+            return text.clone()
+        }
+        fail invalid("El color de \\$name debe tener el formato #RRGGBB o &HBBGGRR&. Recibido ${excerpt(text)}.")
+    }
+    if alpha && text.starts_with("&H") && text.len()==5 && text.ends_with("&") &&
+        is_hex(text.byte(2)) && is_hex(text.byte(3)) { return text.clone() }
+    let n = tag_number(name,text)?
+    if n<0.0 && (name=="bord" || name=="xbord" || name=="ybord" || name=="blur" || name=="be" ||
+        name=="shad" || name=="fscx" || name=="fscy") {
+        let key=if source.is_empty() || source==text { "" }
+            else if source.starts_with("(") { excerpt(source,48) }
+            else { " (${excerpt(source,48)})" }
+        fail invalid("El valor de \\$name$key debe ser mayor o igual a 0. Recibido $text.")
+    }
+    if relative {
+        let base = if name == "fscx" { ctx.sx } else if name == "fscy" { ctx.sy } else { ctx.size }
+        return number(n*base)
+    }
+    if alpha {
+        if n<0.0 || n>255.0 { fail invalid("El alfa de \\$name debe estar entre 0 y 255. Recibido $text.") }
+        return "&H${hex_byte(n.round().to_u64())}&"
+    }
+    if name=="an" && (n<1.0 || n>9.0 || n!=n.floor()) { fail invalid("Usa un entero del 1 al 9 en \\an.") }
+    if name=="q" && (n<0.0 || n>3.0 || n!=n.floor()) { fail invalid("Usa un entero del 0 al 3 en \\q.") }
+    if name=="p" && (n<0.0 || n>30.0 || n!=n.floor()) { fail invalid("Usa un entero del 0 al 30 en \\p.") }
+    text.clone()
+}
+
+priv fn value_separator(s: str,arrows: bool=false) -> Option<u64> fails { lua.Error } {
+    if arrows && !s.contains("<") && !s.contains(">") || !arrows && !s.contains(":") { return .None }
+    let i: u64 = 0
+    while i<s.len() {
+        let c = s.byte(i)
+        if arrows && (c=='<' || c=='>') || !arrows && c==':' { return .Some(i) }
+        if c=='(' || c=='[' || c=='{' { i = closing(s,i)?+1 }
+        else { i+=std.text.scalar_len(c) }
+    }
+    .None
+}
+
+priv fn oscillation_split(value: str) -> Option<u64> fails { lua.Error } {
+    if !value.contains("o") { return .None }
+    let i:u64=0
+    while i<value.len() {
+        let c=value.byte(i)
+        if c=='(' || c=='{' || c=='[' { i=closing(value,i)?+1; continue }
+        if c=='o' && i>0 {
+            let x=value[0..i]
+            if x.ends_with(")") || parameter_number(x).is_some() || x.starts_with("#") || x.starts_with("&H") ||
+                x.len()==3 && (x.starts_with("SC") || x.starts_with("TC") || x.starts_with("SA") || x.starts_with("TA")) {
+                return .Some(i)
+            }
+        }
+        i+=std.text.scalar_len(c)
+    }
+    .None
+}
+
+priv fn Program.oscillation(mut p: Program,ctx: TagScope,tag: str,value: str,params: str,reset: bool,depth: u64) -> str needs { lua.Host } fails { lua.Error } {
+    let time="fx.dur"
+    let step=if params.is_empty() { "2f" } else { params.trim() }
+    if step.starts_with("(") {
+        let end=closing(step,0)?
+        if end+1<step.len() {
+            time=step[1..end].trim()
+            step=step[end+1..step.len()].trim()
+        }
+    }
+    if time.is_empty() || time=="()" || step=="()" { fail invalid("Falta la duración o el intervalo de oscilación de \\$tag.") }
+    let body=quote("\\$tag$value")
+    let tags=p.eval_tag("tag.oscill($time,$step,$body)")?
+    p.expand(ctx,show_value(tags),reset,depth+1)?
+}
+
+priv fn Program.scalar(mut p: Program,ctx: TagScope,key: str,value: str,reset: bool,nested: bool,depth: u64,mut initial: str) -> str needs { lua.Host } fails { lua.Error } {
+    if key.is_empty() { fail invalid("Falta el nombre de la etiqueta.") }
+    let name = key.clone()
+    let s = value.trim()
+    if key == "txt" || key == "shp" {
+        if s != ".a" && s != ".c" { fail invalid("Completa \\$key con .a para el alfa o .c para el color.") }
+        let colors = if key == "txt" { ctx.text.clone() } else { ctx.shape.clone() }
+        if s == ".a" && common_alpha(colors) is .Some(alpha) { return alpha }
+        let out = ""
+        for i in 0..colors.len() {
+            let k = if colors.len() == 3 && i >= 1 { i+2 } else { i+1 }
+            if s == ".a" { out.push("\\${k}a${alpha_tag(colors[i])}") }
+            else if s == ".c" { out.push("\\${k}c${color_tag(colors[i])}") }
+        }
+        return out
+    }
+    if name.starts_with("r") || name.starts_with("fn") {
+        return "\\$key$s"
+    }
+    let mut_time = name.ends_with("tmd") || name.ends_with("tm")
+    let animated = name.ends_with("t") || mut_time
+    if animated {
+        let n = if name.ends_with("tmd") { 3u64 } else if mut_time { 2u64 } else { 1u64 }
+        name = name[0..name.len()-n].clone()
+    }
+    let origin = name.starts_with("fr") && name.ends_with("o")
+    if origin { name = name[0..name.len()-1].clone() }
+    let relative = name.starts_with("fs") && name.ends_with("r")
+    if relative { name = name[0..name.len()-1].clone() }
+    if name == "fsc" { name = "fscxy" }
+    let identical = name == "fscxyi"
+    let tags = channels(name)
+    if tags.is_empty() || digit(key.byte(0)) && name.len()>2 && tags.len() != name.len()-1 {
+        fail invalid("Canal de color o alfa no válido en \\$key. Usa los canales 1, 2, 3 o 4.")
+    }
+    for tag in tags {
+        if !valid_scalar(tag) {
+            fail invalid("Etiqueta desconocida \\$key. Si usas una variable, escríbela entre paréntesis, por ejemplo \\bord(grosor).")
+        }
+    }
+    if oscillation_split(s)? is .Some(i) {
+        return p.oscillation(ctx,key,s[0..i],s[i+1..s.len()],reset,depth)?
+    }
+    let mut_end = ""
+    let timed = false
+    let duration = ctx.duration*0.5
+    let pair = false
+    if value_separator(s)? is .Some(mid) {
+        pair = mid+1==s.len() || s.byte(mid+1)!=':'
+        if pair && !nested { fail invalid("Usa : dentro de una transición o :: para interpolar entre bucles en \\$key.") }
+        let start = mid+if pair { 1u64 } else { 2u64 }
+        mut_end = s[start..s.len()].trim()
+        s = s[0..mid].trim()
+        if mut_end.is_empty() || s.is_empty() || value_separator(mut_end)?.is_some() {
+            fail invalid("Indica un valor inicial y otro final en \\$key.")
+        }
+    } else if animated && !s.is_empty() {
+        let sep = if s.starts_with("(") { closing(s,0)?+1 } else {
+            let i: u64 = 0
+            while i < s.len() && (digit(s.byte(i)) || s.byte(i) == '.' || s.byte(i) == 'f') { i += 1 }
+            i
+        }
+        if sep > 0 && sep < s.len() && s.byte(sep) == 'd' {
+            let first = p.parameter(ctx,s[0..sep].clone(),name)?
+            let rise = tag_number(key,first)?
+            if rise<0.0 { fail invalid("La duración de subida de \\$key debe ser mayor o igual a 0. Recibido $first ms.") }
+            duration = peak_time(rise,ctx.duration)
+            s = s[sep+1..s.len()].trim()
+            if s.is_empty() { fail invalid("Falta el valor después de d en \\$key.") }
+            timed = true
+        }
+    }
+    let until = s.find("~") ?? s.len()
+    let back_time = if until > 0 && until+1 < s.len() {
+        let time = p.parameter(ctx,s[until+1..s.len()].trim(),name)?
+        s = s[0..until+1].clone()
+        let delay=tag_number(key,time)?
+        if delay<0.0 { fail invalid("La duración de retorno de \\$key debe ser mayor o igual a 0. Recibido $time ms.") }
+        delay
+    } else { 0.0 }
+    if value_separator(s,true)? is .Some(shift) && shift>0 {
+        if shift+1==s.len() || value_separator(s[shift+1..s.len()],true)?.is_some() {
+            fail invalid("La interpolación de \\$name requiere dos extremos separados por < o >.")
+        }
+        let a = p.parameter(ctx,s[0..shift].trim(),name)?
+        let b = p.parameter(ctx,s[shift+1..s.len()].trim(),name)?
+        if a.is_empty() || b.is_empty() { fail invalid("Falta un extremo de la interpolación de \\$name.") }
+        let t = if s.byte(shift)=='>' { ctx.step } else { ctx.line_step }
+        let u = ass_value(ctx,tags[0],a,false)?
+        let v = ass_value(ctx,tags[0],b,false)?
+        if u.starts_with("&H") { s=mix(u,v,t) }
+        else { s=tag_decimal(name,between(tag_number(name,u)?,tag_number(name,v)?,t)) }
+    }
+
+    let inverse = s.ends_with("-") && s.len() > 1
+    let back = s.ends_with("~") && s.len() > 1
+    if back || inverse { s = s[0..s.len()-1].trim() }
+    let series = (s.starts_with("{") || s.starts_with("-{") || s.starts_with(">{") || s.starts_with("<{")) && s.ends_with("}")
+    let out = ""
+    let defaults = ""
+    let end_tags = ""
+    let base = ""
+    for i in 0..tags.len() {
+        let tag = tags[i]
+        let def = default_tag(ctx,tag)
+        let text = if reset || s == "~" || name == "bss" { def.clone() }
+        else if series {
+            let op = if s.starts_with("<") || s.starts_with("{") { ctx.line_step } else { ctx.step }
+            let expr=if s.starts_with("{") { s.clone() } else { s[1..s.len()].clone() }
+            let list=p.eval_tag(expr)?
+            validate_series(list,tag,expr)?
+            let val = interpolate([.Nil,.Num(op),move list])?
+            ass_value(ctx,tag,show_value(val[0]),relative)?
+        } else {
+            if i == 0 || !identical { base = p.parameter(ctx,s,tag)? }
+            ass_value(ctx,tag,base,relative,s)?
+        }
+        if !mut_end.is_empty() {
+            let target = ass_value(ctx,tag,p.parameter(ctx,mut_end,tag)?,relative,mut_end)?
+            if pair {
+                out.push("\\$tag$text")
+                if text!=target { end_tags.push("\\$tag$target") }
+            } else if text.starts_with("&H") && target.starts_with("&H") {
+                out.push("\\$tag${mix(text,target,ctx.begin)}")
+                end_tags.push("\\$tag${mix(text,target,ctx.end)}")
+            } else {
+                let a = tag_number(tag,text)?
+                let b = tag_number(tag,target)?
+                out.push("\\$tag${number(between(a,b,ctx.begin))}")
+                end_tags.push("\\$tag${number(between(a,b,ctx.end))}")
+            }
+            continue
+        }
+        out.push("\\$tag$text")
+        if inverse {
+            let opposite = number(-(std.num.parse_f64(text) ?? 0.0))
+            defaults.push("\\$tag$opposite")
+        } else { defaults.push("\\$tag$def") }
+    }
+    if reset { return defaults }
+    let prefix = if origin { "\\org(${number(ctx.x)},${number(ctx.y)})" } else { "" }
+    if nested && !mut_end.is_empty() {
+        if !pair && out==end_tags { return "$prefix$out" }
+        initial.push("$prefix$out")
+        return end_tags
+    }
+    if !end_tags.is_empty() { return "$prefix$out\\t($end_tags)" }
+    if timed || mut_time {
+        let rise = transform(0.0,duration,1.0,out)
+        let fall = transform(duration,ctx.duration,1.0,defaults)
+        return "$prefix$rise$fall"
+    }
+    if animated { return "$prefix\\t($out)" }
+    if back_time > 0.0 { return "$prefix$out${transform(0.0,back_time,1.0,defaults)}" }
+    if back || inverse { return "$prefix$out\\t($defaults)" }
+    "$prefix$out"
+}
+
+priv fn Program.params(mut p: Program,ctx: TagScope,name: str,body: str) -> Vec<str> needs { lua.Host } fails { lua.Error } {
+    let result: Vec<str> = []
+    for s in arguments(body) {
+        if s.is_empty() { fail invalid("Falta el valor ${result.len()+1} de \\$name. Revisa las comas.") }
+        result.push(p.parameter(ctx,s,name)?)
+    }
+    result
+}
+
+priv fn val(v: Vec<str>,i: u64,fallback: f64 = 0.0) -> f64 {
+    if i < v.len() { std.num.parse_f64(v[i]) ?? fallback } else { fallback }
+}
+
+priv fn ordered_times(values: Vec<str>,start: u64,tag: str) fails { lua.Error } {
+    if val(values,start)>val(values,start+1) {
+        fail invalid("En \\$tag, el tiempo ${values[start+1]} ms es anterior a ${values[start]} ms. Ordena los tiempos de menor a mayor.")
+    }
+}
+
+priv fn Program.function_tag(mut p: Program,ctx: TagScope,name: str,body: str,extra: str) -> str needs { lua.Host } fails { lua.Error } {
+    if name == "org" && body.trim().is_empty() { return "\\org(${number(ctx.x)},${number(ctx.y)})" }
+    let v = p.params(ctx,name,body)?
+    let count = v.len()
+    let clip = name=="clip" || name=="iclip"
+    let vector = clip && count>0 && (v[count-1].starts_with("m ") || v[count-1].starts_with("n "))
+    let expected = match name {
+        "pos" | "org" | "fad" => if count!=2 { "2 valores" } else { "" },
+        "fade" => if count!=7 { "7 valores" } else { "" },
+        "move" | "movevc" => if count!=4 && count!=6 { "4 coordenadas y, de forma opcional, 2 tiempos" } else { "" },
+        "clip" | "iclip" => if vector && count>2 || !vector && count!=4 { "4 coordenadas o un dibujo vectorial" } else { "" },
+        _ => "",
+    }
+    if !expected.is_empty() || body.ends_with(",") {
+        if body.ends_with(",") { fail invalid("Sobra la coma final de \\$name.") }
+        fail invalid("Se esperaban $expected en \\$name. Se recibieron $count.")
+    }
+    for i in 0..count {
+        if vector && i+1==count { break }
+        let n = tag_number(name,v[i])?
+        if name=="fad" && n<0.0 {
+            let part=if i==0 { "entrada" } else { "salida" }
+            let param=arguments(body)[i]
+            fail invalid("La duración de $part de \\fad (${excerpt(param,48)}) debe ser mayor o igual a 0. Recibido ${v[i]} ms.")
+        }
+        if name=="fade" && i<3 && (n<0.0 || n>255.0) { fail invalid("Los tres valores de alfa en \\fade deben estar entre 0 y 255.") }
+        if vector && (n<1.0 || n>30.0 || n!=n.floor()) { fail invalid("La escala del recorte debe ser un entero del 1 al 30.") }
+    }
+    if (name=="move" || name=="movevc") && count==6 { ordered_times(v,4,name)? }
+    if name=="fade" {
+        for i in 3u64..6 { ordered_times(v,i,name)? }
+    }
+    if vector {
+        if !extra.is_empty() { fail invalid("Solo los recortes rectangulares de \\$name admiten desplazamientos.") }
+        validate_path(v[count-1])?
+    }
+    else if clip {
+        for i in 0u64..2 {
+            if val(v,i)>val(v,i+2) {
+                let end=v[i+2].clone()
+                v[i+2]=v[i].clone()
+                v[i]=move end
+            }
+        }
+    }
+    let args = std.text.join(v,",")
+    let out = "\\$name($args)"
+    if clip && !extra.is_empty() {
+        for section in arguments(extra) {
+            if !section.starts_with("{") || !section.ends_with("}") { fail invalid("Agrupa los desplazamientos de \\$name entre llaves.") }
+            let group=section[1..section.len()-1].trim()
+            if group.ends_with(",") { fail invalid("Sobra la coma final del desplazamiento de \\$name.") }
+            let z = p.params(ctx,name,group)?
+            if z.len()<4 || z.len()>5 { fail invalid("Usa {inicio,fin,x,y} en \\$name con aceleración opcional.") }
+            for item in z { let _ = tag_number(name,item)? }
+            ordered_times(z,0,name)?
+            if val(z,4,1.0)<0.0 { fail invalid("La aceleración de \\$name debe ser mayor o igual a 0.") }
+            let x = val(z,2)
+            let y = val(z,3)
+            let tag = "\\$name(${number(val(v,0)+x)},${number(val(v,1)+y)},${number(val(v,2)+x)},${number(val(v,3)+y)})"
+            out.push(transform(val(z,0),val(z,1),val(z,4,1.0),tag))
+        }
+    }
+    out
+}
+
+priv fn intermediate_tags(ctx: TagScope,tags: str,progress: f64) -> Option<str> {
+    let out=""
+    for tag in tags.split("\\") {
+        if tag.is_empty() { continue }
+        let i=if digit(tag.byte(0)) { 1u64 } else { 0u64 }
+        while i<tag.len() && is_lower(tag.byte(i)) { i+=1 }
+        if i==0 || i==tag.len() { return .None }
+        let name=tag[0..i].clone()
+        let target=tag[i..tag.len()].clone()
+        let source=default_tag(ctx,name)
+        if source.starts_with("&H") && target.starts_with("&H") && source.len()==target.len() {
+            out.push("\\$name${mix(source,target,progress)}")
+        } else {
+            match name {
+                "fs" | "fsp" | "fscx" | "fscy" | "blur" | "be" | "frx" | "fry" | "frz" | "fr" |
+                "fax" | "fay" | "bord" | "xbord" | "ybord" | "shad" | "xshad" | "yshad" => (),
+                _ => { return .None },
+            }
+            let a=std.num.parse_f64(source) ?? { return .None }
+            let b=std.num.parse_f64(target) ?? { return .None }
+            out.push("\\$name${tag_decimal(name,between(a,b,progress))}")
+        }
+    }
+    .Some(move out)
+}
+
+priv fn bounded_transition(ctx: TagScope,left: f64,right: f64,accel: f64,tags: str) -> str {
+    let duration=ctx.duration
+    if duration<=0.0 || left>=right || left>=duration || left==0.0 || left>0.0 && right<=duration {
+        return transform(left,right,accel,tags)
+    }
+    if right<=0.0 { return tags.clone() }
+    let start=left.max(0.0)
+    let stop=right.min(duration)
+    let initial=""
+    let final=tags.clone()
+    if left<0.0 {
+        initial=intermediate_tags(ctx,tags,-left/(right-left)) ?? { return transform(left,right,accel,tags) }
+    }
+    if right>duration {
+        final=intermediate_tags(ctx,tags,(duration-left)/(right-left)) ?? { return transform(left,right,accel,tags) }
+    }
+    "$initial${transform(start,stop,accel,final)}"
+}
+
+
+priv fn Program.transition(mut p: Program,ctx: TagScope,name: str,body: str,extra: str,depth: u64,trajectory: bool) -> str needs { lua.Host } fails { lua.Error } {
+    let split = body.find("\\") ?? body.len()
+    let args: Vec<str> = []
+    let inside = ""
+    if split < body.len() {
+        let params = body[0..split].trim()
+        if !params.is_empty() && !params.ends_with(",") { fail invalid("Falta una coma antes de las etiquetas de \\$name.") }
+        args = p.params(ctx,"t",params)?
+        inside = body[split..body.len()].clone()
+    } else {
+        let parts = arguments(body)
+        if parts.is_empty() { fail invalid("Faltan las etiquetas de la transición \\$name.") }
+        let last = parts.len()-1
+        inside = show_value(p.eval_tag(parts[last])?)
+        if !inside.starts_with("\\") { fail invalid("Falta una etiqueta al final de la transición \\$name.") }
+        for i in 0..last { args.push(p.parameter(ctx,parts[i],"t")?) }
+    }
+    if args.len() > 3 { fail invalid("La transición \\$name admite inicio, fin y aceleración antes de las etiquetas.") }
+    for v in args { let _ = tag_number(name,v)? }
+    if args.len()>=2 && ctx.duration>0.0 { ordered_times(args,0,name)? }
+    let before = ""
+    let tags = p.expand_tags(ctx,inside,name=="tzero",depth+1,true,mut before)?
+    if tags.contains("\\t(") || before.contains("\\t(") {
+        fail invalid("No anides una transición dentro de \\$name. Escribe cada \\t en el mismo nivel.")
+    }
+    let scoped = name.contains("s") || name.contains("c") || name.contains("w") || name.contains("f")
+    let duration = if scoped { ctx.unit_time } else { ctx.duration }
+    let base = if scoped { ctx.offset } else { 0.0 }
+    let left = if args.len() > 1 { val(args,0) } else { 0.0 }
+    let right = if args.len() > 1 { val(args,1,duration) } else { duration }
+    let accel = if args.len() == 1 { val(args,0,1.0) } else { val(args,2,1.0) }
+    if accel<0.0 { fail invalid("La aceleración de \\$name debe ser mayor o igual a 0. Recibido ${number(accel)}.") }
+    let t1 = base+if name.starts_with("te") { duration-right } else { left }
+    let t2 = base+if name.starts_with("te") { duration-left } else { right }
+    if !before.is_empty() {
+        let initial = if t1<=0.0 { before.clone() } else { transform(t1,t1,1.0,before) }
+        return if tags.is_empty() { initial.clone() } else { "${initial}${transform(t1,t2,accel,tags)}" }
+    }
+    if tags.is_empty() { return "" }
+    if name == "t" && extra.is_empty() {
+        if args.is_empty() { return "\\t($tags)" }
+        if args.len() == 1 { return "\\t(${number(accel)},$tags)" }
+        if t2==0.0 && t1<=0.0 { return tags }
+        if trajectory && tags.starts_with("\\fscx") && tags.contains("\\fscy") { return transform(t1,t2,accel,tags) }
+        return bounded_transition(ctx,t1,t2,accel,tags)
+    }
+    let original = bounded_transition(ctx,t1,t2,accel,tags)
+    if name.ends_with("~") || name.ends_with("5") || name.ends_with("7") || name == "td" || !extra.is_empty() {
+        let defaults = p.expand(ctx,inside,true,depth+1)?
+        if name.ends_with("~") {
+            let initial = if t1 <= 0.0 { tags.clone() } else { transform(t1,t1,accel,tags) }
+            return std.text.join([initial,transform(t1,t2,accel,defaults)],"")
+        }
+        if name.ends_with("5") {
+            let mid = (t1+t2)*0.5
+            return std.text.join([transform(t1,mid,accel,tags),transform(mid,t2,accel,defaults)],"")
+        }
+        if name.ends_with("7") {
+            if t2 >= duration { return original }
+            return std.text.join([original,transform(t2,duration,accel,defaults)],"")
+        }
+        let z = p.params(ctx,"td",extra)?
+        if z.len()>3 { fail invalid("El retorno de \\$name admite pausa, duración y aceleración.") }
+        for v in z { let _ = tag_number(name,v)? }
+        if val(z,1)<0.0 { fail invalid("La duración del retorno de \\$name debe ser mayor o igual a 0.") }
+        if val(z,2,1.0)<0.0 { fail invalid("La aceleración de retorno de \\$name debe ser mayor o igual a 0.") }
+        let start = t2+val(z,0)
+        let stop = start+val(z,1)
+        return std.text.join([original,transform(start,stop,val(z,2,1.0),defaults)],"")
+    }
+    original
+}
+
+priv fn is_lower(c: u8) -> bool { c >= 'a' && c <= 'z' }
+
+priv fn next_override(s: str,start: u64) -> u64 fails { lua.Error } {
+    let i = start
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\\' || c == '}' { break }
+        if c == '(' && i+1 < s.len() && s.byte(i+1) == '\\' { break }
+        if c == '(' || c == '[' || c == '{' { i = closing(s,i)?+1 }
+        else { i += std.text.scalar_len(c) }
+    }
+    i
+}
+
+priv fn transition_name(name: str) -> bool {
+    if name=="tzero" || name=="ti" || name=="tp" || name=="td" { return true }
+    let k: u64 = 1
+    if k<name.len() && name.byte(k)=='e' { k += 1 }
+    if k<name.len() && "sfwc".contains(name[k..k+1]) { k += 1 }
+    if k==name.len() { return true }
+    k+1==name.len() && (digit(name.byte(k)) || "~-x".contains(name[k..k+1]))
+}
+
+priv fn structural(tag: str) -> bool {
+    tag == "org" || tag == "pos" || tag == "move" || tag == "fad" || tag == "fade" ||
+        tag == "clip" || tag == "iclip" || tag == "movevc" || tag == "jitter" || tag == "distort"
+}
+
+priv fn static_origin(s: str) -> str fails { lua.Error } {
+    let first = s.find("\\org(") ?? s.len()
+    if first == s.len() { return s.clone() }
+    let start = first
+    let i: u64 = 0
+    while i < first {
+        let t = s.find_from("\\t(",i) ?? first
+        if t >= first { break }
+        i = closing(s,t+2)?+1
+        if i > first { start=t; break }
+    }
+    let end = closing(s,first+4)?+1
+    let result = "${s[0..start]}${s[first..end]}${s[start..first]}"
+    i = end
+    while i < s.len() {
+        let origin = s.find_from("\\org(",i) ?? s.len()
+        result.push(s[i..origin])
+        if origin == s.len() { break }
+        i = closing(s,origin+4)?+1
+    }
+    result
+}
+
+pub fn Program.expand(mut p: Program,ctx: TagScope,s: str,reset: bool,depth: u64) -> str needs { lua.Host } fails { lua.Error } {
+    let before = ""
+    p.expand_tags(ctx,s,reset,depth,false,mut before)?
+}
+
+priv fn Program.expand_tags(mut p: Program,ctx: TagScope,s: str,reset: bool,depth: u64,nested: bool,mut before: str) -> str needs { lua.Host } fails { lua.Error } {
+    let trajectory=false
+    if depth > 16 || s.len() > 2097152 { fail invalid("Demasiadas etiquetas anidadas.") }
+    let pos: u64 = 0
+    let out = ""
+    if depth==0 {
+        let clean = s.trim()
+        if clean.starts_with("{\\") && clean.ends_with("}") {
+            return p.expand(ctx,clean[1..clean.len()-1],reset,depth+1)?
+        }
+        if !clean.is_empty() && !clean.starts_with("\\") && !clean.starts_with("(\\") {
+            fail invalid("Se esperaba una etiqueta ASS como \\blur2. El texto visible va en Salida.")
+        }
+    }
+    while pos < s.len() {
+        if s.byte(pos) == '(' && pos+1 < s.len() && s.byte(pos+1) == '\\' {
+            let last = closing(s,pos)?
+            let part = s[pos+1..last].clone()
+            out.push(p.expand(ctx,part,reset,depth+1)?)
+            pos = last+1
+            if pos < s.len() && s.byte(pos) == '~' {
+                let norm = p.expand(ctx,part,true,depth+1)?
+                out.push("\\t($norm)")
+                pos += 1
+            }
+            continue
+        }
+        let i = s.find_from("\\",pos) ?? s.len()
+        let leftover = s[pos..i].trim()
+        if !nested && leftover.starts_with("}") && leftover.ends_with("{") {
+            out.push(s[pos..i])
+        } else if !leftover.is_empty() {
+            fail invalid("Texto inesperado entre etiquetas «${excerpt(leftover,48)}». Revisa los paréntesis y las barras.")
+        }
+        if i == s.len() { break }
+        let start = i+1
+        if start == s.len() { fail invalid("Falta el nombre de la etiqueta al final de la expresión.") }
+        if s.byte(start) == '\\' { pos = start; continue }
+        if s.byte(start) == '[' {
+            let condition = closing(s,start)?
+            if condition+1 >= s.len() || s.byte(condition+1) != '[' { fail invalid("Falta una rama de la condición.") }
+            let yes = closing(s,condition+1)?
+            let has_no = yes+1 < s.len() && s.byte(yes+1) == '['
+            let no = if has_no { closing(s,yes+1)? } else { yes }
+            let v = p.eval_tag(s[start+1..condition].trim())?
+            let ok = if v is .Bool(b) { b } else { !(v is .Nil) }
+            if ok { out.push(p.expand(ctx,s[condition+2..yes],reset,depth+1)?) }
+            else if has_no { out.push(p.expand(ctx,s[yes+2..no],reset,depth+1)?) }
+            pos = no+1
+            continue
+        }
+        let k = start
+        while k < s.len() && digit(s.byte(k)) { k += 1 }
+        if k==start && s.byte(k)=='K' { k += 1 }
+        else { while k < s.len() && is_lower(s.byte(k)) { k += 1 } }
+        if k == start { fail invalid("Nombre de etiqueta inválido cerca de ${excerpt(s[i..s.len()].clone(),38)}.") }
+        let tag = s[start..k].clone()
+        if tag=="an" { trajectory=s[k..s.len()].starts_with("7\\q2") }
+        else if tag=="p" || tag=="r" { trajectory=false }
+        let time = tag.starts_with("t") && tag != "txt"
+        if time {
+            while k < s.len() && (digit(s.byte(k)) || s.byte(k) == '~' || s.byte(k) == '-') { k += 1 }
+            tag = s[start..k].clone()
+        }
+        if time && !transition_name(tag) { fail invalid("Transición desconocida \\$tag.") }
+        if time || structural(tag) {
+            if k==s.len() || s.byte(k)!='(' { fail invalid("Faltan los paréntesis de \\$tag.") }
+            let end = closing(s,k)?
+            pos = end+1
+            let extra = ""
+            if pos < s.len() && s.byte(pos) == '(' {
+                let last = closing(s,pos)?
+                if !time && tag!="clip" && tag!="iclip" {
+                    fail invalid("Sobra el segundo grupo de paréntesis de \\$tag.")
+                }
+                extra = s[pos+1..last].trim()
+                if extra.is_empty() { fail invalid("El segundo grupo de paréntesis de \\$tag está vacío.") }
+                if extra.ends_with(",") { fail invalid("Sobra la coma final del segundo grupo de \\$tag.") }
+                pos = last+1
+            }
+            let body = s[k+1..end].trim()
+            if time { out.push(p.transition(ctx,tag,body,extra,depth,trajectory)?) }
+            else if !reset { out.push(p.function_tag(ctx,tag,body,extra)?) }
+        } else {
+            pos = next_override(s,k)?
+            out.push(p.scalar(ctx,tag,s[k..pos],reset,nested,depth,mut before)?)
+        }
+        if out.len() > 2097152 { fail invalid("Las etiquetas de un evento superan 2 MiB.") }
+    }
+    if depth == 0 && out.contains("\\org(") { return static_origin(out)? }
+    out
+}
+
+pub fn Program.returned(mut p: Program,ctx: TagScope,text: str) -> str needs { lua.Host } fails { lua.Error } {
+    let result = ""
+    let pos: u64 = 0
+    while pos < text.len() {
+        let a = text.find_from("{",pos) ?? text.len()
+        let b = text.find_from("}",a) ?? text.len()
+        if b == text.len() {
+            if a+1<text.len() && text.byte(a+1)=='\\' { fail invalid("Falta cerrar el bloque de etiquetas de Salida con }.") }
+            result.push(text[pos..text.len()])
+            break
+        }
+        result.push(text[pos..a+1])
+        let tags = text[a+1..b].clone()
+        if tags.contains("\\") { result.push(p.expand(ctx,tags,false,0)?) }
+        else { result.push(tags) }
+        result.push("}")
+        pos = b+1
+    }
+    result
+}

@@ -1,0 +1,78 @@
+namespace kite
+
+priv fn cycle(value: f64,period: f64) -> f64 {
+    value-period*(value/period).floor()
+}
+
+priv fn alternate(k: f64) -> f64 {
+    if cycle(k,2.0)==0.0 { 1.0 } else { -1.0 }
+}
+
+priv fn bounce(k: f64,start: f64,stop: f64) -> f64 {
+    let d=(stop-start).abs()
+    if d==0.0 { return start }
+    let p=d-(cycle(k-1.0,d*2.0)-d).abs()
+    if stop>start { start+p } else { start-p }
+}
+
+@derive(Copy)
+priv struct Phase {
+    priv group: f64
+    priv forward: f64
+    priv reverse: f64
+    priv first: f64
+    priv last: f64
+}
+
+priv fn phase(k: f64,span: f64) -> Phase {
+    let width=if span==0.0 { 1.0 } else { span }
+    let group=(k/width).ceil()
+    let forward=width*(1.0-group)+k
+    let reverse=width*group-k+1.0
+    Phase { group:group,forward:forward,reverse:reverse,first:(reverse/width).floor(),last:(forward/width).floor() }
+}
+
+pub fn indices(args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+    if args.len()!=5 { fail invalid("math.i necesita un contador y tres parámetros.") }
+    let k=expect_number(args[1],"El contador de math.i")?
+    if k!=k.floor() { fail invalid("El contador de math.i debe ser un entero. Recibido ${number(k)}.") }
+    let a=expect_number(args[2],"A de math.i")?
+    let b=expect_number(args[3],"B de math.i")?
+    let c=expect_number(args[4],"C de math.i")?
+    let u=phase(k,a)
+    let v=phase(k,b)
+    let w=phase(k,c)
+    let alt=alternate(k)
+    let sign=alternate(u.group)
+    let even=(1.0+alt)*0.5
+    let even_a=(1.0+sign)*0.5
+    let even_b=(1.0+alternate(v.group))*0.5
+    let even_c=(1.0+alternate(w.group))*0.5
+    let first=if k==1.0 { 1.0 } else { 0.0 }
+    let step=cycle(k-1.0,(b-a).abs()+1.0)
+    let width=if a==0.0 { 1.0 } else { a }
+    let values=[
+        -alt,alt,-sign,sign,even,1.0-even,even_a,1.0-even_a,
+        a*even,a*(1.0-even),a*even_b,a*(1.0-even_b),a+(b-a)*even,a+(b-a)*even_c,
+        b*u.group,u.forward,u.reverse,-u.forward*sign,bounce(k,1.0,a),bounce(k,a,1.0),
+        bounce(k,a,b),if a<=b { a+step } else { a-step },
+        1.0-first,first,a*(1.0-first),a*first,a*first+b*(1.0-first),
+        1.0-u.first,u.last,u.first,1.0-u.last,
+        a*(1.0-v.first),a*v.last,a*v.first,a*(1.0-v.last),
+        a*w.first+b*(1.0-w.first),a*(1.0-w.last)+b*w.last,((k-1.0)/width).floor()+1.0
+    ]
+    let names=[
+        "+,-","-,+","++,--","--,++","0,1","1,0","00,11","11,00",
+        "0,A","A,0","00,AA","AA,00","A,B","AA,BB","A,mB",
+        "1-->A","A-->1","1-->A,-1-->-A","1-->A-->1","A-->1-->A","A-->B-->A","A-->B",
+        "0,11","1,00","0,AA","A,00","A,BB","0<->11","00<->1","1<->00","11<->0",
+        "0<->AA","00<->A","A<->00","AA<->0","A<->BB","AA<->B","N,n"
+    ]
+    let entries:Vec<lua.Entry>=[]
+    for value in values {
+        if !value.is_finite() { fail invalid("Los parámetros de math.i generan valores fuera de rango.") }
+        push_val(mut entries,.Num(value+0.0))
+    }
+    for i in 0..names.len() { put_num(mut entries,names[i],values[i]+0.0) }
+    [.Table(move entries)]
+}

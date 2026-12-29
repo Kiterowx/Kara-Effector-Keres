@@ -1,0 +1,454 @@
+namespace kite
+
+pub fn polar(angle: f64,radius: f64) -> Point {
+    let radians = angle*0.017453292519943295
+    Point { x: radius*std.f64.cos(radians), y: -radius*std.f64.sin(radians) }
+}
+
+priv fn radial(mut out: str,cmd: str,angle: f64,radius: f64) {
+    let p = polar(angle,radius)
+    add_point(mut out,cmd,p.x,p.y)
+}
+
+priv fn origin(path: str) -> str fails { lua.Error } {
+    let data = coords(path)?
+    let b = bounds(data)
+    draw(data,-b.left,-b.top)
+}
+
+priv fn band(a: lua.Value,i: u64) -> (f64,bool) fails { lua.Error } {
+    let n = vec_len(a)
+    if n>0 {
+        if at(a,i%n+1) is .Some(v) { return width_band(v)? }
+        fail invalid("La lista de franjas debe contener valores consecutivos.")
+    }
+    width_band(a)?
+}
+
+priv fn width_band(v: lua.Value) -> (f64,bool) fails { lua.Error } {
+    let hidden = vec_len(v)>0
+    let width = if hidden { num_at(v,1) } else { numeric(v) }
+    if !width.is_finite() || width<=0.0 || width>1000000.0 {
+        fail invalid("El ancho de cada franja debe ser un número positivo.")
+    }
+    (width,hidden)
+}
+
+priv fn scaled_path(mut out: str,path: Vec<Point>,b: Box,size: f64,hole: bool) {
+    let scale_x = size/b.w
+    let scale_y = size/b.h
+    for i in 0..path.len() {
+        let p = path[i]
+        let cmd = if hole && i==0 { "l" } else { p.cmd.clone() }
+        add_point(mut out,cmd,(p.x-b.left)*scale_x-size*0.5,(p.y-b.top)*scale_y-size*0.5)
+    }
+}
+
+priv fn concentric(a: [lua.Value],size: f64) -> str fails { lua.Error } {
+    let paths = coords(string_arg(a,3))?
+    let b = bounds(paths)
+    if b.w<=0.0 || b.h<=0.0 { fail invalid("Se necesita un dibujo con ancho y alto en shape.multi3.") }
+    let reverse = coords(reversed(paths)?)?
+    let (first,_) = band(a[2],0)?
+    let out = ""
+    scaled_path(mut out,paths,b,first,false)
+    let diameter = first
+    let i: u64 = 1
+    while diameter <= size {
+        if i > 1024 || i*paths.len() > 65000 { fail invalid("Demasiados puntos en los anillos de shape.multi3.") }
+        let (width,skip) = band(a[2],i)?
+        let prev = diameter
+        diameter += 2.0*width
+        if !skip {
+            scaled_path(mut out,paths,b,diameter,false)
+            scaled_path(mut out,reverse,b,prev,true)
+        }
+        i += 1
+    }
+    origin(out)?
+}
+
+priv fn rect_ring(mut out: str,inner: f64,outer: f64) {
+    let b = number(outer)
+    out.push("m -$b -$b l -$b $b $b $b $b -$b -$b -$b ")
+    if inner > 0.0 {
+        let a = number(inner)
+        out.push("l -$a -$a $a -$a $a $a -$a $a -$a -$a ")
+    }
+}
+
+pub fn pattern(key: str,a: [lua.Value]) -> str fails { lua.Error } {
+    let result = ""
+    if a.len()<3 { fail invalid("Faltan parámetros de la figura.") }
+    let size = arg(a,1).abs()
+    if key == "multi2" {
+        let step = arg(a,3,6.0).max(0.1)
+        let w = (size/step).ceil()*step
+        let h = (arg(a,2).abs()/step).ceil()*step
+        let n = bound(((w+h)/step).round(),8192)?
+        for i in 0..n {
+            let u = i.to_f64()*step
+            let v = ((i+1).to_f64()*step).min(w+h)
+            add_point(mut result,"m",(u-h).max(0.0),u.min(h))
+            if u < h && v > h { add_point(mut result,"l",0.0,h) }
+            add_point(mut result,"l",(v-h).max(0.0),v.min(h))
+            add_point(mut result,"",v.min(w),(v-w).max(0.0))
+            if u < w && v > w { add_point(mut result,"",w,0.0) }
+            add_point(mut result,"",u.min(w),(u-w).max(0.0))
+        }
+        return result
+    } else if key == "multi4" {
+        let count = bound(arg(a,2,6.0).abs().round().max(3.0),2048)?
+        let rings = arg(a,3,1.0).round().max(1.0)
+        let limit = bound(arg(a,4,25.0).abs().round(),1024)?
+        let radius = (size.round()/2.0).ceil()
+        let step = (radius/rings).round().max(1.0)
+        let angle = 360.0/count.to_f64()
+        let turn = if count%2==0 { 0.0 } else if count%4==1 { angle/4.0 } else { -angle/4.0 }
+        let k: u64 = 0
+        while radius>0.0 && k<limit {
+            if count*(k+1)>8192 { fail invalid("Demasiados sectores.") }
+            let inner = (radius-step).max(0.0)
+            for i in 0..count {
+                let start = turn+angle*i.to_f64()
+                radial(mut result,"m",start+angle,inner)
+                radial(mut result,"l",start+angle,radius)
+                radial(mut result,"",start,radius)
+                radial(mut result,"",start,inner)
+            }
+            radius = inner
+            k += 1
+        }
+        return origin(result)?
+    } else if key == "multi3" {
+        return concentric(a,size)?
+    } else {
+        let (first,_) = band(a[2],0)?
+        rect_ring(mut result,0.0,first/2.0)
+        let reach = first
+        let i: u64 = 1
+        while reach*2.0<size {
+            if i>=1024 { fail invalid("Demasiadas franjas en shape.multi1.") }
+            let (step,skip) = band(a[2],i)?
+            if !skip { rect_ring(mut result,reach-first/2.0,reach-first/2.0+step) }
+            reach += step
+            i += 1
+        }
+        return origin(result)?
+    }
+}
+
+pub fn animated(a: [lua.Value]) -> str fails { lua.Error } {
+    let duration = arg(a,1)
+    let step = arg(a,2)
+    let count = arg(a,3).max(1.0)
+    let idx = arg(a,4).max(1.0)
+    let s = string_arg(a,5)
+    let mode = string_arg(a,6)
+    if step <= 0.0 { fail invalid("La animación requiere una duración positiva por cuadro.") }
+    let n = bound(duration/(step*count),8192)?
+    let out = "{\\alpha&HFF&"
+    for i in 0..n {
+        let t = (idx-1.0+count*i.to_f64())*step
+        if t < duration {
+            out.push(transform(t,t+1.0,1.0,"\\alpha&H00&"))
+            if t+step < duration { out.push(transform(t+step,t+step+1.0,1.0,"\\alpha&HFF&")) }
+        }
+    }
+    out.push(mode)
+    out.push("}")
+    out.push(s)
+    out
+}
+
+priv fn gear_profile(profile: str) -> Vec<Point> fails { lua.Error } {
+    let path = coords(profile)?
+    if path.len()<2 || path[0].cmd!="m" { fail invalid("Usa un dibujo abierto para el diente de graph.gear.") }
+    let start = path[0].clone()
+    let end = path[path.len()-1].clone()
+    let length = start.dist(end)
+    if length==0.0 { fail invalid("Los dos extremos del diente deben ser distintos.") }
+    let ux = (end.x-start.x)/length
+    let uy = (end.y-start.y)/length
+    for i in 0..path.len() {
+        let x = path[i].x-start.x
+        let y = path[i].y-start.y
+        path[i].x=x*ux+y*uy
+        path[i].y=y*ux-x*uy
+        if path[i].cmd=="m" || path[i].cmd=="n" { path[i].cmd="l" }
+    }
+    let box=bounds(path)
+    for i in 0..path.len() {
+        path[i].x=(path[i].x-box.left-0.5*box.w)/length
+        path[i].y=(path[i].y-box.top-0.5*box.h)/length
+    }
+    path
+}
+
+priv fn gear_edge(radius: f64,n: u64,profile: Vec<Point>) -> str {
+    let pitch=360.0/n.to_f64()
+    let length=2.0*std.f64.PI*radius/n.to_f64()
+    let t=0.34*pitch/90.0
+    let a=radius*0.56
+    let x2=radius-(radius-a)*t*t
+    let y2=-t*(2.0*a*(1.0-t)+radius*t)
+    let u=1.0-t
+    let x3=u*u*u*radius+3.0*u*u*t*radius+3.0*u*t*t*a
+    let y3=-3.0*u*u*t*a-3.0*u*t*t*radius-t*t*t*radius
+    let out=""
+    for i in 0..n {
+        let center=i.to_f64()*pitch
+        let angle=center-0.67*pitch
+        radial(mut out,if i==0 { "m" } else { "l" },angle,radius)
+        let (x,y)=rotate_point(radius,-a*t,angle)
+        add_point(mut out,"b",x,y)
+        let (p,q)=rotate_point(x2,y2,angle)
+        add_point(mut out,"",p,q)
+        let (r,s)=rotate_point(x3,y3,angle)
+        add_point(mut out,"",r,s)
+        for v in profile {
+            let (tx,ty)=rotate_point(radius+length*(0.45+v.y*0.3),-v.x*length*0.3,center)
+            add_point(mut out,v.cmd,tx,ty)
+        }
+    }
+    radial(mut out,"l",-0.67*pitch,radius)
+    out
+}
+
+priv fn hub(mut out: str,r: f64,clockwise: bool) {
+    let direction=if clockwise { -90.0 } else { 90.0 }
+    add_point(mut out,"m",0.0,-r)
+    for i in 0u64..4 {
+        let a=i.to_f64()*direction
+        let x=if clockwise { r } else { -r }
+        let (u,v)=rotate_point(x*0.56,-r,a)
+        let (p,q)=rotate_point(x,-r*0.56,a)
+        let (b,c)=rotate_point(x,0.0,a)
+        add_point(mut out,"b",u,v)
+        add_point(mut out,"",p,q)
+        add_point(mut out,"",b,c)
+    }
+}
+
+pub fn gear(a: [lua.Value]) -> str fails { lua.Error } {
+    if a.len()<4 { fail invalid("Faltan los parámetros del engranaje.") }
+    let radius = expect_number(a[1],"El radio de graph.gear")?
+    let teeth = expect_number(a[2],"El número de dientes de graph.gear")?
+    if radius<=0.0 || radius>1000000.0 { fail invalid("El radio del engranaje debe ser positivo y menor o igual a un millón.") }
+    if teeth<3.0 || teeth>4096.0 || teeth!=teeth.floor() { fail invalid("Usa un número entero de dientes entre 3 y 4096.") }
+    let n=teeth.to_u64()
+    let profile=gear_profile(string_arg(a,3))?
+    let double=arg(a,4)!=0.0
+    if (profile.len()+4)*n>65500 { fail invalid("Demasiados puntos para los dientes del engranaje.") }
+    let out=gear_edge(radius,n,profile)
+    if double { out.push(reversed(coords(gear_edge(radius*0.7,n,profile))?)?) }
+    hub(mut out,radius*if double { 0.55 } else { 0.9 },!double)
+    hub(mut out,radius*if double { 0.45 } else { 0.75 },double)
+    hub(mut out,radius*0.25,!double)
+    origin(out)?
+}
+
+priv fn path_coordinate(n: f64) -> f64 {
+    std.num.parse_f64(number(n)) ?? n
+}
+
+priv fn random_clip(seed: lua.Value,gap: f64,width: f64,height: f64,x: f64,y: f64) -> str fails { lua.Error } {
+    let rng=pattern_rng(seed,"tag.split_clip")?
+    let range=RandomRange {}
+    let span=0.0
+    let points: Vec<Point>=[Point { cmd:"m",x:0.0,y:range.draw(mut rng,height) }]
+    while span<width+height {
+        if points.len()>4096 { fail invalid("El recorte aleatorio de tag.split_clip supera los 4096 segmentos. Aumenta el alto.") }
+        span+=range.draw(mut rng,height).max(height.min(1.0))
+        points.push(Point { cmd:"l",x:span,y:range.draw(mut rng,height) })
+    }
+    let left=x-span/2.0
+    let top=y-path_coordinate(height+gap)/2.0
+    let bottom=top+path_coordinate(gap)
+    let clip="\\clip("
+    clip.push(draw(points,left,top))
+    add_point(mut clip,"l",left+span,top)
+    add_point(mut clip,"l",left,top)
+    add_point(mut clip,"l",left,top+height)
+    clip.push(draw(points,left,bottom))
+    add_point(mut clip,"l",left+span,bottom+height)
+    add_point(mut clip,"l",left,bottom+height)
+    "${clip.trim_end()})"
+}
+
+pub fn split_clip(a: [lua.Value]) -> str fails { lua.Error } {
+    let kind=string_arg(a,1)
+    let curved=kind=="curves"
+    if !curved && kind!="triangles" && kind!="random" {
+        fail invalid("El perfil de tag.split_clip debe ser \"curves\", \"triangles\" o \"random\".")
+    }
+    if a.len()<7 || a.len()>8 { fail invalid("Revisa las dimensiones de tag.split_clip.") }
+    let gap=expect_number(a[2],"La separación de tag.split_clip")?
+    let width=expect_number(a[3],"El ancho de tag.split_clip")?
+    let height=expect_number(a[4],"El alto de tag.split_clip")?
+    let x=expect_number(a[5],"El centro X de tag.split_clip")?
+    let y=expect_number(a[6],"El centro Y de tag.split_clip")?
+    if gap<0.0 || width<0.0 || height<=0.0 {
+        fail invalid("En tag.split_clip usa un alto positivo y un ancho y una separación mayores o iguales a 0.")
+    }
+    if kind=="random" {
+        if a.len()!=8 { fail invalid("Falta la semilla del recorte aleatorio de tag.split_clip.") }
+        return random_clip(a[7],gap,width,height,x,y)?
+    }
+    if a.len()==8 && !(a[7] is .Nil) { fail invalid("Solo el perfil random de tag.split_clip admite una semilla.") }
+    let count=bound(width/height,4095)?+if curved { 1u64 } else { 0u64 }
+    let span=count.to_f64()*height
+    let left=x-span/2.0
+    let far=path_coordinate(height+gap)
+    let top=y-far/2.0
+    let path="\\clip("
+    for side in 0u64..2 {
+        let base=if side==0 { top } else { top+path_coordinate(gap) }
+        let edge=top+if side==0 { height } else { far }
+        let current=if curved { edge } else { base }
+        let next=if curved { base } else { edge }
+        add_point(mut path,"m",left,current)
+        for i in 0..count {
+            let right=left+(i+1).to_f64()*height
+            if curved {
+                let mid=right-height/2.0
+                add_point(mut path,"b",mid,current)
+                add_point(mut path,"",mid,next)
+                add_point(mut path,"",right,next)
+            } else { add_point(mut path,"l",right,next) }
+            let prev=current
+            current=next
+            next=prev
+        }
+        let limit=if side==0 { base } else { edge }
+        add_point(mut path,"l",left+span,limit)
+        add_point(mut path,"l",left,limit)
+        if side==0 { add_point(mut path,"l",left,edge) }
+    }
+    path=path.trim_end()
+    path.push(")")
+    path
+}
+
+
+pub fn scatter_clip(a: [lua.Value]) -> str fails { lua.Error } {
+    if a.len()!=9 { fail invalid("Faltan datos de tag.scatter_clip.") }
+    let path=coords(string_arg(a,1))?
+    let shape=bounds(path)
+    if shape.w<=0.0 || shape.h<=0.0 { fail invalid("El dibujo de tag.scatter_clip necesita ancho y alto.") }
+    let size=expect_number(a[2],"El tamaño de tag.scatter_clip")?
+    let phase=expect_number(a[3],"El avance de tag.scatter_clip")?
+    let width=expect_number(a[4],"El ancho de tag.scatter_clip")?
+    let height=expect_number(a[5],"El alto de tag.scatter_clip")?
+    let x=expect_number(a[6],"El centro X de tag.scatter_clip")?
+    let y=expect_number(a[7],"El centro Y de tag.scatter_clip")?
+    if phase<0.0 || phase>1.0 { fail invalid("El avance de tag.scatter_clip debe estar entre 0 y 1.") }
+    if size<0.0 || width<0.0 || height<=0.0 {
+        fail invalid("En tag.scatter_clip usa un alto positivo y un tamaño y un ancho mayores o iguales a 0.")
+    }
+    let rng=pattern_rng(a[8],"tag.scatter_clip")?
+    let range=RandomRange { paired:true }
+    let vertical=RandomRange { paired:true,signed:true }
+    let centers: Vec<Point>=[Point { x:0.0,y:0.0 }]
+    let span=0.0
+    while span<width+height {
+        if centers.len()>4096 || centers.len()*path.len()>65536 {
+            fail invalid("tag.scatter_clip supera los 4096 dibujos o los 65 536 puntos.")
+        }
+        span+=range.draw(mut rng,0.6*height,height)
+        centers.push(Point { x:span,y:0.0 })
+    }
+    for p in mut centers { p.y=vertical.draw(mut rng,0.0,0.4*height) }
+    let points: Vec<Point>=[]
+    for i in 1..centers.len() {
+        let center=centers[i-1]
+        let extent=between(size,2.0*center.dist(centers[i]),phase)
+        let dx=center.x-extent/2.0
+        let dy=center.y-extent/2.0
+        for p in path {
+            let px=(p.x-shape.left)*extent/shape.w
+            let py=(p.y-shape.top)*extent/shape.h
+            points.push(Point { cmd:p.cmd.clone(),x:path_coordinate(px+dx),y:path_coordinate(py+dy) })
+        }
+    }
+    let b=bounds(points)
+    let trace=draw(points,x-b.left-b.w/2.0,y-b.top-b.h/2.0)
+    "\\clip(${trace.trim_end()})"
+}
+
+priv fn sample_strip(values: Vec<f64>,t: f64) -> f64 {
+    let n=values.len()-1
+    let k=t*n.to_f64()
+    let i=k.floor().to_u64()
+    if i>=n { return values[n] }
+    (between(values[i],values[i+1],k-i.to_f64())*1000.0).round()/1000.0
+}
+
+priv fn strip_values(v: lua.Value,label: str,maximum: f64) -> Vec<f64> fails { lua.Error } {
+    let values=number_list(v,label,8192)?
+    if values.is_empty() { fail invalid("$label requiere al menos un valor.") }
+    for i in 0..values.len() {
+        if values[i]<0.0 || values[i]>maximum {
+            fail invalid("$label · valor ${i+1}. Se esperaba un número de 0 a ${number(maximum)} y se recibió ${number(values[i])}.")
+        }
+    }
+    values
+}
+
+pub fn strip_gradient(a: [lua.Value]) -> str fails { lua.Error } {
+    if a.len()<5 { fail invalid("shape.strip requiere la cantidad de franjas, las transparencias y el dibujo.") }
+    let count=expect_number(a[1],"La cantidad de franjas de shape.strip")?
+    if count<1.0 || count>8192.0 || count!=count.floor() {
+        fail invalid("Usa entre 1 y 8192 franjas enteras en shape.strip. Se recibió ${number(count)}.")
+    }
+    let alpha=strip_values(a[2],"La lista de transparencias de shape.strip",255.0)?
+    let blur: Vec<f64>=if a[3] is .Nil { [] } else { strip_values(a[3],"La lista de desenfoques de shape.strip",10000.0)? }
+    let path=origin(string_arg(a,4))?
+    if path.is_empty() || (path.len()+40)*count.to_u64()>4194304 { fail invalid("Usa un dibujo válido y más pequeño en shape.strip.") }
+    let out=""
+    for i in 0..count.to_u64() {
+        let t=i.to_f64()/(count-1.0).max(1.0)
+        out.push("{\\alpha")
+        std.text.push_f64_trimmed(mut out,sample_strip(alpha,t),3)
+        if !blur.is_empty() {
+            out.push("\\blur")
+            std.text.push_f64_trimmed(mut out,sample_strip(blur,t),3)
+        }
+        out.push("}")
+        out.push(path)
+    }
+    out
+}
+
+pub fn scatter_shapes(a: [lua.Value]) -> str fails { lua.Error } {
+    if a.len()<3 { fail invalid("shape.scatter necesita un dibujo y una lista de posiciones.") }
+    let points=coords(string_arg(a,1))?
+    let b=bounds(points)
+    if b.w==0.0 || b.h==0.0 { fail invalid("El dibujo de shape.scatter necesita ancho y altura.") }
+    let n=vec_len(a[2])
+    if n==0 || n>4096 || n*points.len()>131072 { fail invalid("Usa de 1 a 4096 figuras y hasta 131 072 puntos en shape.scatter.") }
+    let out=""
+    for i in 1..n+1 {
+        let row=at(a[2],i) ?? lua.Value.Nil
+        let label="Figura $i de shape.scatter"
+        if vec_len(row)<4 || vec_len(row)>5 { fail invalid("$label. Usa {x, y, ancho, alto, etiquetas}.") }
+        let x=expect_number(at(row,1) ?? lua.Value.Nil,"$label · X")?
+        let y=expect_number(at(row,2) ?? lua.Value.Nil,"$label · Y")?
+        let w=expect_number(at(row,3) ?? lua.Value.Nil,"$label · ancho")?
+        let h=expect_number(at(row,4) ?? lua.Value.Nil,"$label · alto")?
+        if w<=0.0 || h<=0.0 { fail invalid("$label. El ancho y el alto deben ser positivos.") }
+        if vec_len(row)==5 {
+            let tags=at(row,5) ?? lua.Value.Nil
+            let text=tags.to_str() ?? { fail invalid("$label. Las etiquetas deben ser texto.") }
+            if !text.is_empty() { out.push("{"); out.push(text); out.push("}") }
+        }
+        for p in points {
+            let px=(p.x-b.left)*w/b.w+x
+            let py=(p.y-b.top)*h/b.h+y
+            if px.abs()>2147483647.0 || py.abs()>2147483647.0 { fail invalid("$label. Coordenada fuera de rango.") }
+            add_point(mut out,p.cmd,px,py)
+        }
+        if out.len()>4194304 { fail invalid("La salida de shape.scatter supera 4 MiB.") }
+    }
+    out
+}

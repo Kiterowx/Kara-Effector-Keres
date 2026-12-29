@@ -1,0 +1,387 @@
+namespace kite
+
+@derive(Copy)
+pub struct LineMetrics {
+    pub ascent: f64
+    pub height: f64
+}
+
+@derive(Copy)
+pub struct FontMetrics {
+    pub windows: LineMetrics
+    pub horizontal: LineMetrics
+    pub typographic: LineMetrics
+    pub em: f64
+    pub em_top: f64
+    pub underline: f64
+    pub thickness: f64
+    pub strike: f64
+    pub weight: f64
+}
+
+pub struct Face {
+    pub rules: FontMetrics
+    pub kern: u64
+    pub data: Vec<u8>
+    pub cff: Option<Compact> = .None
+    pub cmap: u64
+    pub glyphs: u64
+    pub locations: u64
+    pub metrics: u64
+    pub hcount: u64
+    pub count: u64
+    pub long: bool
+}
+
+pub fn u16be(d: [u8],i: u64) -> u64 {
+    if i+2 > d.len() { return 0 }
+    d[i].to_u64()*256+d[i+1].to_u64()
+}
+
+priv fn signed(d: [u8],i: u64) -> f64 {
+    let n = u16be(d,i).to_f64()
+    if n >= 32768.0 { n-65536.0 } else { n }
+}
+
+priv fn byte_signed(n: u8) -> f64 {
+    if n >= 128 { n.to_f64()-256.0 } else { n.to_f64() }
+}
+
+pub fn u32be(d: [u8],i: u64) -> u64 {
+    u16be(d,i)*65536+u16be(d,i+2)
+}
+
+priv fn section(d: [u8],start: u64,tag: str,limit: bool=false) -> u64 {
+    let count = u16be(d,start+4)
+    if count > 512 || start+12+count*16 > d.len() { return 0 }
+    for k in 0..count {
+        let i = start+12+k*16
+        if d[i] == tag.byte(0) && d[i+1] == tag.byte(1) && d[i+2] == tag.byte(2) && d[i+3] == tag.byte(3) {
+            let pos = u32be(d,i+8)
+            if pos+u32be(d,i+12) <= d.len() { return if limit { pos+u32be(d,i+12) } else { pos } }
+        }
+    }
+    0
+}
+
+priv fn unicode_table(d: [u8],cmap: u64) -> u64 {
+    let count = u16be(d,cmap+2)
+    if count > 256 { return 0 }
+    let best: u64 = 0
+    for k in 0..count {
+        let i = cmap+4+k*8
+        let platform = u16be(d,i)
+        if platform != 0 && platform != 3 { continue }
+        let sub = cmap+u32be(d,i+4)
+        let fmt = u16be(d,sub)
+        if fmt == 12 && sub+16 <= d.len() { return sub }
+        if fmt == 4 && sub+16 <= d.len() { best = sub }
+    }
+    best
+}
+
+pub fn face(move data: Vec<u8>,offset: u64) -> Option<Face> {
+    let start = if u32be(data,0) == 0x74746366 && offset == 0 { u32be(data,12) } else { offset }
+    let cff: Option<Compact> = .None
+    if u32be(data,start) == 0x4f54544f {
+        let at=section(data,start,"CFF ")
+        if at==0 { return .None }
+        let .Ok(c)=try compact(data,at,section(data,start,"CFF ",true)) else { return .None }
+        cff=.Some(move c)
+    } else if u32be(data,start) != 65536 && u32be(data,start) != 0x74727565 { return .None }
+    let glyf = section(data,start,"glyf")
+    let loca = section(data,start,"loca")
+    let map = section(data,start,"cmap")
+    let head = section(data,start,"head")
+    let hhea = section(data,start,"hhea")
+    let hmtx = section(data,start,"hmtx")
+    let maxp = section(data,start,"maxp")
+    if (glyf == 0 || loca == 0) && cff.is_none() || map == 0 || head == 0 || hhea == 0 || hmtx == 0 || maxp == 0 { return .None }
+    let idx = unicode_table(data,map)
+    let count = u16be(data,maxp+4)
+    let hcount = u16be(data,hhea+34)
+    let long = u16be(data,head+50) == 1
+    let up = signed(data,hhea+4)
+    let down = -signed(data,hhea+6)
+    let horizontal=LineMetrics { ascent:up,height:up+down }
+    let os2 = section(data,start,"OS/2")
+    if os2 != 0 && u16be(data,os2+74) > 0 {
+        up = u16be(data,os2+74).to_f64()
+        down = u16be(data,os2+76).to_f64()
+    }
+    if idx == 0 || count == 0 || hcount == 0 || up+down <= 0.0 { return .None }
+    let post=section(data,start,"post")
+    let em=u16be(data,head+18).to_f64()
+    let top=if os2!=0 { signed(data,os2+68) } else { 0.0 }
+    let descender=if os2!=0 { signed(data,os2+70) } else { 0.0 }
+    let unit=(up+down)/20.0
+    let kern=kerning_table(data,start)
+    let rules=FontMetrics {
+        windows:LineMetrics { ascent:up,height:up+down },
+        horizontal:horizontal,
+        typographic:LineMetrics { ascent:top,height:top-descender },
+        em: em,
+        em_top: if top>0.0 && top<=em && top-descender==em { top } else { 0.88*em },
+        underline: if post!=0 { signed(data,post+8) } else { -unit },
+        thickness: if post!=0 { signed(data,post+10) } else { unit },
+        strike: if os2!=0 { signed(data,os2+28) } else { 5.0*unit },
+        weight: if os2!=0 { signed(data,os2+26) } else { unit },
+    }
+    .Some(Face { rules:rules,kern:kern,data: move data,cff:move cff, cmap: idx, glyphs: glyf, locations: loca, metrics: hmtx,
+        hcount: hcount, count: count, long: long })
+}
+
+priv fn kerning_table(data: [u8],start: u64) -> u64 {
+    let base=section(data,start,"kern")
+    if base==0 || u16be(data,base)!=0 { return 0 }
+    let limit=section(data,start,"kern",true)
+    let p=base+4
+    let count=u16be(data,base+2)
+    if count>256 { return 0 }
+    for _i in 0..count {
+        let size=u16be(data,p+2)
+        if size<6 || p+size>limit { return 0 }
+        if u16be(data,p+4)==1 && 14+6*u16be(data,p+6)<=size { return p+6 }
+        p+=size
+    }
+    0
+}
+
+pub fn Face.pair_delta(font: Face,left: u64,right: u64) -> f64 {
+    if font.kern==0 || left==0 || right==0 { return 0.0 }
+    let target=left*65536+right
+    let lo:u64=0
+    let hi=u16be(font.data,font.kern)
+    while lo<hi {
+        let mid=(lo+hi)/2
+        let pos=font.kern+8+6*mid
+        let key=u32be(font.data,pos)
+        if key==target { return signed(font.data,pos+4) }
+        if key<target { lo=mid+1 } else { hi=mid }
+    }
+    0.0
+}
+
+pub fn Face.lookup(font: Face,c: u32) -> u64 {
+    let cp = c.to_u64()
+    let base = font.cmap
+    let data = font.data
+    let lo: u64 = 0
+    if u16be(data,base) == 12 {
+        let hi = u32be(data,base+12)
+        if base+16+hi*12 > data.len() { return 0 }
+        while lo < hi {
+            let mid = (lo+hi)/2
+            let group = base+16+12*mid
+            let first = u32be(data,group)
+            if cp < first { hi = mid }
+            else if cp > u32be(data,group+4) { lo = mid+1 }
+            else { return u32be(data,group+8)+cp-first }
+        }
+        return 0
+    }
+    let count = u16be(data,base+6)/2
+    if cp > 65535 || base+16+8*count > data.len() { return 0 }
+    let hi = count
+    while lo < hi {
+        let mid = (lo+hi)/2
+        if u16be(data,base+14+mid*2) < cp { lo = mid+1 }
+        else { hi = mid }
+    }
+    if lo == count { return 0 }
+    let addr = base+16+count*2+lo*2
+    let first = u16be(data,addr)
+    if cp < first { return 0 }
+    let delta = u16be(data,addr+count*2)
+    let offset = u16be(data,addr+count*4)
+    if offset == 0 { return (cp+delta)%65536 }
+    let id = u16be(data,addr+count*4+offset+(cp-first)*2)
+    if id == 0 { 0 } else { (id+delta)%65536 }
+}
+
+pub fn Face.advance(font: Face,id: u64) -> f64 {
+    let k = if id < font.hcount { id } else { font.hcount-1 }
+    u16be(font.data,font.metrics+4*k).to_f64()
+}
+
+priv fn Face.loc(font: Face,id: u64) -> u64 {
+    if font.long { font.glyphs+u32be(font.data,font.locations+4*id) }
+    else { font.glyphs+2*u16be(font.data,font.locations+2*id) }
+}
+
+priv fn deltas(d: [u8],flags: Vec<u8>,pos: u64,axis: u8,end: u64) -> (Vec<f64>,u64) fails { lua.Error } {
+    let result: Vec<f64> = []
+    let value = 0.0
+    let p = pos
+    for bits in flags {
+        let same = (bits & (axis*8)) != 0
+        if (bits & axis) != 0 {
+            if p >= end { fail invalid("Coordenada truncada en la fuente.") }
+            value += if same { d[p].to_f64() } else { -d[p].to_f64() }
+            p += 1
+        } else if !same {
+            if p+2 > end { fail invalid("Coordenada truncada en la fuente.") }
+            value += signed(d,p)
+            p += 2
+        }
+        result.push(value)
+    }
+    (move result,p)
+}
+
+priv fn contour(mut points: Vec<Point>,x: Vec<f64>,y: Vec<f64>,flags: Vec<u8>,lo: u64,hi: u64) {
+    let i = lo
+    let end = hi
+    let sx = x[lo]
+    let sy = y[lo]
+    if flags[lo] & 1 != 0 { i += 1 }
+    else if flags[hi-1] & 1 != 0 {
+        end -= 1
+        sx = x[end]
+        sy = y[end]
+    } else {
+        sx = (x[lo]+x[hi-1])*0.5
+        sy = (y[lo]+y[hi-1])*0.5
+    }
+    let px = sx
+    let py = sy
+    points.push(Point { x: sx, y: sy, cmd: "m" })
+    while i < end {
+        let cx = x[i]
+        let cy = y[i]
+        if flags[i] & 1 != 0 {
+            points.push(Point { x: cx, y: cy, cmd: "l" })
+            px = cx
+            py = cy
+        } else {
+            let tx = sx
+            let ty = sy
+            if i+1 < end {
+                tx = x[i+1]
+                ty = y[i+1]
+                if flags[i+1] & 1 != 0 { i += 1 }
+                else { tx = (cx+tx)*0.5; ty = (cy+ty)*0.5 }
+            }
+            points.push(Point { x: (px+2.0*cx)/3.0, y: (py+2.0*cy)/3.0, cmd: "b" })
+            points.push(Point { x: (tx+2.0*cx)/3.0, y: (ty+2.0*cy)/3.0 })
+            points.push(Point { x: tx, y: ty })
+            px = tx
+            py = ty
+        }
+        i += 1
+    }
+}
+
+pub fn Face.outline(font: Face,id: u64,mut path: Vec<Point>,mut budget: u64,depth: u64) fails { lua.Error } {
+    if id >= font.count || depth >= 12 || budget == 0 { fail invalid("Referencia de glifo no válida.") }
+    budget -= 1
+    let start = font.loc(id)
+    let end = font.loc(id+1)
+    if start == end { return }
+    if start+10 > end || end > font.data.len() { fail invalid("Contorno de letra truncado.") }
+    let data = font.data
+    let parts = u16be(data,start)
+    let p = start+10
+    if parts >= 32768 {
+        let more = true
+        while more {
+            if p+6 > end { fail invalid("Glifo compuesto dañado.") }
+            let bits = u16be(data,p)
+            let child = u16be(data,p+2)
+            p += 4
+            let dx = 0.0
+            let dy = 0.0
+            if bits & 1 != 0 {
+                dx = signed(data,p)
+                dy = signed(data,p+2)
+                p += 4
+            } else {
+                dx = byte_signed(data[p])
+                dy = byte_signed(data[p+1])
+                p += 2
+            }
+            if bits & 2 == 0 { dx = 0.0; dy = 0.0 }
+            let a = 1.0
+            let b = 0.0
+            let c = 0.0
+            let d = 1.0
+            if bits & 8 != 0 {
+                a = signed(data,p)/16384.0
+                d = a
+                p += 2
+            } else if bits & 64 != 0 {
+                a = signed(data,p)/16384.0
+                d = signed(data,p+2)/16384.0
+                p += 4
+            } else if bits & 128 != 0 {
+                a = signed(data,p)/16384.0
+                b = signed(data,p+2)/16384.0
+                c = signed(data,p+4)/16384.0
+                d = signed(data,p+6)/16384.0
+                p += 8
+            }
+            if p > end { fail invalid("Matriz de glifo truncada.") }
+            let first = path.len()
+            font.outline(child,mut path,mut budget,depth+1)?
+            for k in first..path.len() {
+                let x = path[k].x
+                let y = path[k].y
+                path[k].x = a*x+c*y+dx
+                path[k].y = b*x+d*y+dy
+            }
+            more = bits & 32 != 0
+        }
+    } else if parts > 0 {
+        if parts > 4096 || p+parts*2+2 > end { fail invalid("Cabecera de contorno dañada.") }
+        let count = u16be(data,p+parts*2-2)+1
+        if count > 32768 { fail invalid("Demasiados puntos en una letra.") }
+        p += 2*parts
+        p += 2+u16be(data,p)
+        let flags: Vec<u8> = []
+        while flags.len() < count {
+            if p >= end { fail invalid("Los datos del glifo están incompletos.") }
+            let f = data[p]
+            p += 1
+            flags.push(f)
+            if f & 8 != 0 {
+                if p >= end { fail invalid("Glifo comprimido dañado.") }
+                for _ in 0..data[p].to_u64() { flags.push(f) }
+                p += 1
+            }
+        }
+        let (x,after_x) = deltas(data,flags,p,2,end)?
+        let (y,_) = deltas(data,flags,after_x,4,end)?
+        let first: u64 = 0
+        for k in 0..parts {
+            let stop = u16be(data,start+10+k*2)+1
+            if stop > count || stop <= first { fail invalid("Índices de contorno inválidos.") }
+            contour(mut path,x,y,flags,first,stop)
+            first = stop
+        }
+        if path.len() > 131072 { fail invalid("El contorno de la letra es demasiado complejo.") }
+    }
+}
+
+pub fn Face.glyph(font: Face,id: u64) -> (Vec<Point>,StemHints) fails { lua.Error } {
+    if font.cff is .Some(c) { return c.outline(font.data,id)? }
+    let path: Vec<Point> = []
+    let budget: u64 = 128
+    font.outline(id,mut path,mut budget,0)?
+    (move path,StemHints {})
+}
+
+priv fn Face.extremum(font: Face,code: u32,offset: u64) -> f64 {
+    let id = font.lookup(code)
+    if id==0 || id>=font.count { return 0.0 }
+    let base = font.loc(id)
+    if base+10>font.loc(id+1) || base+10>font.data.len() { return 0.0 }
+    signed(font.data,base+offset)
+}
+
+pub fn Face.vertical_zones(font: Face) -> VerticalZones {
+    if font.glyphs==0 { return VerticalZones {} }
+    VerticalZones {
+        lower: font.extremum('x',8), round: font.extremum('o',8),
+        capital: font.extremum('H',8), ascender: font.extremum('k',8), descender: font.extremum('p',4),
+    }
+}

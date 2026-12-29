@@ -1,0 +1,326 @@
+namespace kite
+
+@derive(Copy)
+pub struct VerticalZones {
+    pub lower: f64 = 0.0
+    pub round: f64 = 0.0
+    pub capital: f64 = 0.0
+    pub ascender: f64 = 0.0
+    pub descender: f64 = 0.0
+}
+
+pub struct GlyphGrid {
+    priv hints: StemHints = StemHints {}
+    pub zones: VerticalZones = VerticalZones {}
+    pub bottom: f64 = 0.0
+    pub top: f64 = 0.0
+    pub body: f64 = 0.0
+    pub mark: f64 = 0.0
+    pub baseline: bool = false
+    pub middle: bool = false
+}
+
+pub fn glyph_grid(font: Face,code: u32,path: Vec<Point>,move hints: StemHints) -> GlyphGrid {
+    if hints.enabled {
+        let top=font.rules.em_top
+        return GlyphGrid { hints:move hints,top:top,bottom:top-font.rules.em }
+    }
+    if path.is_empty() || !(code>='0' && code<='9' || code>='A' && code<='Z' || code>='a' && code<='z' ||
+        code>=0xc0 && code<=0x24f || code>=0x1e00 && code<=0x1eff) {
+        return GlyphGrid {}
+    }
+    let zones = font.vertical_zones()
+    if zones.lower<=0.0 || zones.round<zones.lower || zones.capital<zones.lower || zones.ascender<zones.lower {
+        return GlyphGrid {}
+    }
+    let grid = GlyphGrid { zones: zones,bottom: path[0].y,top: path[0].y }
+    for p in path {
+        grid.bottom = grid.bottom.min(p.y)
+        grid.top = grid.top.max(p.y)
+        if p.y == 0.0 { grid.baseline=true }
+        if p.y == zones.lower { grid.middle=true }
+    }
+    if code>=0xc0 && grid.top>zones.lower {
+        let i:u64=0
+        let mark=grid.top
+        let body=grid.bottom
+        while i<path.len() {
+            let low=path[i].y
+            let high=low
+            i+=1
+            while i<path.len() && path[i].cmd!="m" {
+                low=low.min(path[i].y)
+                high=high.max(path[i].y)
+                i+=1
+            }
+            if low>zones.lower { mark=mark.min(low) } else { body=body.max(high) }
+        }
+        if mark>body && mark<grid.top && body>grid.bottom {
+            grid.body=body
+            grid.mark=mark
+        }
+    }
+    grid
+}
+
+priv fn VerticalZones.fit(z: VerticalZones,y: f64,scale: f64,height: f64) -> f64 {
+    let edge = 0.0
+    for n in [z.lower,z.capital,z.ascender,z.descender] {
+        if (y-n).abs()<(y-edge).abs() { edge=n }
+    }
+    if (y-edge).abs()>height/48.0 { return y*scale }
+    let offset = ((y-edge)*scale*64.0).round()/64.0
+    let size = if offset.abs()<0.5 { 0.0 } else if offset.abs()<0.75 { 0.5 } else { offset.abs().round() }
+    (edge*scale).round()+if offset<0.0 { -size } else { size }
+}
+
+priv fn GlyphGrid.fit(g: GlyphGrid,size: f64,height: f64) -> Vec<Point> {
+    if g.zones.round==0.0 || size<8.0 || g.top<=g.bottom { return [] }
+    let scale = (g.zones.round*size/height+0.625).floor()/g.zones.round
+    if scale<=0.0 { return [] }
+    let low = g.zones.fit(g.bottom,scale,height)
+    let high = g.zones.fit(g.top,scale,height)
+    if high<=low { return [] }
+    let anchors: Vec<Point> = [Point { x: g.bottom,y: low }]
+    if g.baseline && low<0.0 && high>0.0 { anchors.push(Point { x: 0.0,y: 0.0 }) }
+    let mid = (g.zones.lower*scale).round()
+    if g.middle && mid>low && mid<high { anchors.push(Point { x: g.zones.lower,y: mid }) }
+    if g.mark>g.body {
+        let stem=g.zones.fit(g.body,scale,height)
+        let accent=(g.mark*scale*2.0).round()/2.0
+        high=high.round()
+        if g.body>anchors[anchors.len()-1].x && stem>anchors[anchors.len()-1].y && stem<high {
+            anchors.push(Point { x:g.body,y:stem })
+        }
+        if g.mark>anchors[anchors.len()-1].x && accent>anchors[anchors.len()-1].y && accent<high {
+            anchors.push(Point { x:g.mark,y:accent })
+        }
+    }
+    anchors.push(Point { x: g.top,y: high })
+    anchors
+}
+
+priv fn fitted_distance(anchors: Vec<Point>,y: f64,scale: f64) -> f64 {
+    if anchors.is_empty() { return y*scale }
+    if y<=anchors[0].x { return anchors[0].y+(y-anchors[0].x)*scale }
+    for i in 1u64..anchors.len() {
+        let a = anchors[i-1]
+        let b = anchors[i]
+        if y<=b.x && b.x>a.x { return between(a.y,b.y,(y-a.x)/(b.x-a.x)) }
+    }
+    let last=anchors[anchors.len()-1]
+    last.y+(y-last.x)*scale
+}
+
+@derive(Copy)
+priv struct Stem {
+    priv index: u64
+    priv low: f64
+    priv high: f64
+}
+
+priv struct HintMask {
+    priv first: u64
+    priv bits: Vec<u8>
+}
+
+@derive(Copy)
+priv struct BlueZone {
+    priv low: f64
+    priv high: f64
+    priv bottom: bool
+}
+
+pub struct AlignmentZones {
+    pub ideographic: bool = false
+    pub scale: f64 = 0.039625
+    pub shift: f64 = 7.0
+    pub fuzz: f64 = 1.0
+    priv rows: Vec<BlueZone> = []
+}
+
+pub fn AlignmentZones.add(mut z: AlignmentZones,values: [f64],bottom: bool) {
+    let edge=0.0
+    let i:u64=0
+    while i+1<values.len() && z.rows.len()<12 {
+        let low=edge+values[i]
+        edge=low+values[i+1]
+        if low<=edge { z.rows.push(BlueZone { low:low,high:edge,bottom:bottom || i==0 }) }
+        i+=2
+    }
+}
+
+pub fn AlignmentZones.hints(z: AlignmentZones) -> StemHints {
+    let cjk=z.ideographic && (z.rows.is_empty() || z.rows.len()==2 && z.rows[0].high<0.0 && z.rows[1].low>0.0)
+    let alignment=AlignmentZones { ideographic:cjk,scale:z.scale,shift:z.shift,fuzz:z.fuzz }
+    if !cjk { for row in z.rows { alignment.rows.push(row) } }
+    StemHints { enabled:cjk || !z.rows.is_empty(), alignment:move alignment }
+}
+
+priv fn AlignmentZones.lock(z: AlignmentZones,y: f64,bottom: bool,scale: f64) -> Option<f64> {
+    for row in z.rows {
+        if row.bottom!=bottom || y<row.low-z.fuzz || y>row.high+z.fuzz { continue }
+        let edge=if bottom { row.high } else { row.low }
+        let sign=if bottom { -1.0 } else { 1.0 }
+        if scale<z.scale {
+            let bias=(0.6*(1.0-scale/z.scale)).min(0.49)
+            return .Some((edge*scale+sign*bias).round())
+        }
+        let flat=(edge*scale).round()
+        let bound=(y*scale).round()
+        if (y-edge)*sign>=z.shift { return .Some(flat+sign*((bound-flat)*sign).max(1.0)) }
+        return .Some(bound)
+    }
+    .None
+}
+
+pub struct StemHints {
+    pub enabled: bool = false
+    priv alignment: AlignmentZones = AlignmentZones {}
+    priv edges: Vec<Stem> = []
+    priv masks: Vec<HintMask> = []
+}
+
+pub fn StemHints.stems(mut h: StemHints,values: [f64],index: u64) {
+    let edge=0.0
+    let i=values.len()%2
+    while i+1<values.len() {
+        let low=edge+values[i]
+        edge=low+values[i+1]
+        if values[i+1]==-21.0 { low=edge }
+        let high=if values[i+1]==-20.0 { low } else { edge }
+        if high>=low { h.edges.push(Stem { index:index+i/2,low:low,high:high }) }
+        i+=2
+    }
+}
+
+pub fn StemHints.select(mut h: StemHints,at: u64,bits: [u8]) {
+    if h.edges.is_empty() { return }
+    if h.masks.len()>=2048 { h.enabled=false; return }
+    let data: Vec<u8> = []
+    for b in bits { data.push(b) }
+    h.masks.push(HintMask { first:at,bits:move data })
+}
+
+priv fn HintMask.contains(m: HintMask,i: u64) -> bool {
+    let n=i/8
+    n<m.bits.len() && m.bits[n].to_u64() & (128u64 >> (i%8))!=0
+}
+
+priv fn interpolate_stems(anchors: Vec<Point>,s: Stem,scale: f64) -> f64 {
+    let half=(s.high-s.low)*scale/2.0
+    let mid=(s.low+s.high)/2.0
+    let center=fitted_distance(anchors,mid,scale)
+    if !anchors.is_empty() {
+        let first=anchors[0]
+        let last=anchors[anchors.len()-1]
+        if first.x>0.0 && mid<first.x {
+            center=mid*if mid>0.0 { first.y/first.x } else { scale }
+        } else if last.x<0.0 && mid>last.x {
+            center=mid*if mid<0.0 { last.y/last.x } else { scale }
+        }
+    }
+    let a=center-half
+    let b=center+half
+    let da=a.round()-a
+    let db=b.round()-b
+    a+if (da.abs()-db.abs()).abs()<0.00001 { da.min(db) } else if da.abs()<db.abs() { da } else { db }
+}
+
+@derive(Copy)
+priv struct PlacedStem {
+    priv stem: Stem
+    priv low: f64
+    priv high: f64
+    priv locked: bool
+}
+
+priv fn PlacedStem.append(s: PlacedStem,mut points: Vec<Point>) {
+    if !points.is_empty() {
+        let p=points[points.len()-1]
+        if s.stem.low<=p.x || s.low<=p.y { return }
+    }
+    points.push(Point { x:s.stem.low,y:s.low })
+    if s.high>s.low { points.push(Point { x:s.stem.high,y:s.high }) }
+}
+
+priv fn GlyphGrid.em_edges(g: GlyphGrid,scale: f64) -> Vec<Point> {
+    if !g.hints.alignment.ideographic || g.top<=g.bottom { return [] }
+    [Point { x:g.bottom,y:(g.bottom*scale).round()-0.5 },Point { x:g.top,y:(g.top*scale).round()+0.5 }]
+}
+
+priv fn GlyphGrid.stem_positions(g: GlyphGrid,scale: f64) -> Vec<PlacedStem> {
+    let zones=g.hints.alignment
+    let anchors=g.em_edges(scale)
+    let result: Vec<PlacedStem>=[]
+    for s in g.hints.edges {
+        let width=(s.high-s.low)*scale
+        let fixed=zones.lock(s.low,true,scale)
+        if fixed.is_none() && zones.lock(s.high,false,scale) is .Some(top) { fixed=.Some(top-width) }
+        let y=fixed ?? 0.0
+        let p=PlacedStem { stem:s,low:y,high:y+width,locked:fixed.is_some() }
+        if p.locked { p.append(mut anchors) }
+        result.push(p)
+    }
+    for p in mut result {
+        if p.locked { continue }
+        p.low=interpolate_stems(anchors,p.stem,scale)
+        p.high+=p.low
+    }
+    result
+}
+
+priv fn GlyphGrid.stem_grid(g: GlyphGrid,positions: Vec<PlacedStem>,scale: f64,mask: u64) -> Vec<Point> {
+    let locked=g.em_edges(scale)
+    let free: Vec<PlacedStem>=[]
+    for p in positions {
+        if mask>0 && !g.hints.masks[mask-1].contains(p.stem.index) { continue }
+        if p.locked { p.append(mut locked) } else { free.push(p) }
+    }
+    if free.is_empty() { return locked }
+    let fitted: Vec<Point>=[]
+    for s in free {
+        let overlaps=for p in locked {
+            if !(p.x<s.stem.low && p.y<s.low || p.x>s.stem.high && p.y>s.high) { break true }
+        } else { false }
+        if !overlaps { s.append(mut fitted) }
+    }
+    for p in locked { fitted.push(p.clone()) }
+    fitted.sort_by(|a: Point,b: Point| -> std.Ordering {
+        if a.x<b.x { .Less } else if a.x>b.x { .Greater } else { .Equal }
+    })
+    fitted
+}
+
+pub fn GlyphGrid.metrics(g: GlyphGrid,m: LineMetrics,em: f64,size: f64) -> LineMetrics {
+    if !g.hints.enabled || em<=0.0 || size<1.0 || size>=256.0 { return m }
+    let scale=size*64.0/em
+    let up=(m.ascent*scale).ceil()
+    let down=((m.height-m.ascent)*scale).ceil()
+    LineMetrics { ascent:up/scale,height:(up+down)/scale }
+}
+
+pub fn GlyphGrid.trace(g: GlyphGrid,mut result: str,points: Vec<Point>,x: f64,baseline: f64,sx: f64,scale: f64,pixels: f64,height: f64) {
+    let mask:u64=0
+    let anchors=g.fit(pixels,height)
+    let em=g.top-g.bottom
+    let align=g.hints.enabled && em>0.0 && pixels>=8.0 && em*scale<256.0
+    let sy=if align { ((scale*em*64.0).round()*1024.0/em).round()/65536.0 } else { scale }
+    let positions=if align { g.stem_positions(sy) } else { [] }
+    if align && (g.hints.masks.is_empty() || g.hints.masks[0].first!=0) { anchors=g.stem_grid(positions,sy,0) }
+    let start:u64=0
+    let first=0.0
+    for i in 0..points.len() {
+        if align && mask<g.hints.masks.len() && g.hints.masks[mask].first<=i {
+            while mask<g.hints.masks.len() && g.hints.masks[mask].first<=i { mask+=1 }
+            anchors=g.stem_grid(positions,sy,mask)
+        }
+        let p=points[i]
+        let distance=fitted_distance(anchors,p.y,sy)
+        let y=if align { ((baseline*64.0).round()-(distance*64.0).floor())/64.0 } else { baseline-distance }
+        if p.cmd=="m" { start=i; first=y }
+        else if align && (i+1==points.len() || points[i+1].cmd=="m") && p.x==points[start].x && p.y==points[start].y { y=first }
+        let dx=if align { (p.x*sx*64.0).floor()/64.0 } else { p.x*sx }
+        add_point(mut result,p.cmd,x+dx,y)
+    }
+}

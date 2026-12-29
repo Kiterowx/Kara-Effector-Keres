@@ -1,0 +1,292 @@
+namespace kite
+
+@derive(std.Json)
+pub struct Kerning {
+    pub pair: str
+    pub delta: f64
+}
+
+@derive(std.Json)
+pub struct ReadingMetrics {
+    pub height: f64
+    pub advances: Vec<f64>
+    pub colors: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct Line {
+    pub text: str
+    pub style: str
+    pub actor: str
+    pub effect: str
+    pub start: i64
+    pub stop: i64
+    pub layer: i64
+    pub alignment: u64
+    pub margins: Vec<f64>
+    pub font: str
+    pub size: f64
+    pub sx: f64
+    pub sy: f64
+    pub spacing: f64
+    pub tracking_scale: f64 = 1.0
+    pub angle: f64
+    pub outline: f64
+    pub shadow: f64
+    pub bold: bool
+    pub italic: bool
+    pub underline: bool = false
+    pub strikeout: bool = false
+    pub colors: Vec<str>
+    pub width: f64
+    pub height: f64
+    pub descent: f64
+    pub advances: Vec<f64>
+    pub glyphs: Vec<f64> = []
+    pub kerning: Vec<Kerning> = []
+    pub ruby: Option<ReadingMetrics>
+    pub row: u64 = 0
+    pub ordinal: u64 = 0
+    pub pre: Option<i64>
+    pub post: Option<i64>
+}
+
+@derive(std.Json)
+pub struct Job {
+    pub version: u64
+    pub width: f64
+    pub height: f64
+    pub frame: f64
+    pub seed: u64
+    pub filter: bool
+    pub details: bool = false
+    pub syntax_only: bool = false
+    pub controls_only: bool = false
+    pub strip: bool
+    pub merge: bool
+    pub trim: bool
+    pub colors: Vec<str>
+    pub effects: Vec<Vec<str>>
+    pub lines: Vec<Line>
+    pub neighbors: Vec<Line> = []
+}
+
+pub struct Effect {
+    pub mode: str
+    pub name: str
+    pub template: str
+    pub noblank: bool
+    pub vertical: bool
+    pub colors: Vec<str>
+    pub start: str
+    pub stop: str
+    pub fun_x: str
+    pub fun_y: str
+    pub from: str
+    pub to: str
+    pub cx: str
+    pub cy: str
+    pub scale_x: str
+    pub scale_y: str
+    pub align: str
+    pub group_min: u64 = 0
+    pub group_max: u64 = 0
+    pub layer: str
+    pub move_x: str
+    pub move_y: str
+    pub move_t: str
+    pub loops: str
+    pub size: str
+    pub result: str
+    pub tags: str
+    pub variables: str
+    pub auto4: bool
+    pub modify: bool
+    pub reverse: bool
+    pub keep: str
+}
+
+pub fn number(x: f64) -> str {
+    let s = ""
+    if x.abs() >= 0.005 { std.text.push_f64_trimmed(mut s, x, 2) } else { s.push("0") }
+    s
+}
+
+pub fn escape(s: str) -> str {
+    s.replace("%", "%25").replace("\t", "%09").replace("\n", "%0A").replace("\r", "%0D")
+}
+
+pub fn invalid(msg: str) -> lua.Error { lua.Error.host(msg) }
+
+pub fn Effect.parse(fields: Vec<str>) -> Effect fails { lua.Error } {
+    if fields.len() != 35 { fail invalid("Se esperaban 35 campos por efecto.") }
+    for i in 0..fields.len() {
+        if fields[i].len()>262144 { fail invalid("El campo ${i+1} supera 256 KiB.") }
+        if fields[i].contains("\0") { fail invalid("El campo ${i+1} contiene un carácter nulo.") }
+    }
+    let name = fields[1]
+    if name.len()>512 || name.trim().is_empty() { fail invalid("El efecto necesita un nombre de hasta 512 bytes.") }
+    for i in 0..name.len() {
+        if name.byte(i)<32 || name.byte(i)==127 { fail invalid("El nombre del efecto contiene caracteres de control.") }
+    }
+    if phase_name(fields[0]).is_empty() { fail invalid("$name · Categoría desconocida \"${excerpt(fields[0],64)}\".") }
+    let template = match fields[2] {
+        "Line" | "Word" | "Syl" | "Syl Multi" | "Furi" | "Char" | "Convert to Hiragana" | "Convert to Katakana" |
+        "Convert to Romaji" | "Translation Line" | "Translation Word" | "Translation Char" |
+        "Template Line [Word]" | "Template Line [Syl]" | "Template Line [Char]" => fields[2].clone(),
+        _ => fail invalid("$name · Plantilla desconocida \"${excerpt(fields[2],64)}\"."),
+    }
+    if fields[31]!="Lua" && fields[31]!="Automation Auto-4" {
+        fail invalid("$name · Elige Lua o Automation Auto-4 en Lenguaje.")
+    }
+    for i in [3u64,4u64,32u64,33u64] {
+        if fields[i]!="0" && fields[i]!="1" { fail invalid("$name · El campo ${i+1} debe ser 0 o 1.") }
+    }
+    if !fields[34].is_empty() && fields[34]!="Line" && fields[34]!="Word" && fields[34]!="Syl" && fields[34]!="Char" {
+        fail invalid("$name · En Conservar etiquetas elige Line, Word, Syl o Char, o deja el campo vacío.")
+    }
+    let colors: Vec<str> = []
+    for i in 5u64..8 {
+        let channel = if i==5 { 1u64 } else { i-3 }
+        let value = try { ass_color(fields[i],fields[i+3])? } catch {
+            lua.Error { message, .. } => fail invalid("$name · $message en el canal $channel."),
+        }
+        colors.push(move value)
+    }
+    let f = Effect {
+        mode: fields[0].clone(), name: name.clone(), template: move template,
+        noblank: fields[3] == "1", vertical: fields[4] == "1", colors: move colors,
+        start: fields[11].trim(), stop: fields[12].trim(), fun_x: fields[13].trim(),
+        fun_y: fields[14].trim(), from: fields[15].trim(), to: fields[16].trim(),
+        cx: fields[17].trim(), cy: fields[18].trim(), scale_x: fields[19].trim(),
+        scale_y: fields[20].trim(), align: fields[21].trim(), layer: fields[22].trim(),
+        move_x: fields[23].trim(), move_y: fields[24].trim(), move_t: fields[25].trim(),
+        loops: fields[26].trim(), size: fields[27].trim(), result: fields[28].trim(),
+        tags: fields[29].clone(), variables: fields[30].clone(),
+        auto4: fields[31] == "Automation Auto-4", modify: fields[32] == "1",
+        reverse: fields[33] == "1", keep: fields[34].clone(),
+    }
+    if (try f.groups()) is .Err(e) {
+        let reason = field_failure(f,22,0,e.message)
+        fail invalid("${f.name} · ${phase_name(f.mode)}\n${reason.message}")
+    }
+    f
+}
+
+pub fn hex_byte(n: u64) -> str {
+    let hex = "0123456789ABCDEF"
+    let a = n % 256 / 16
+    let b = n % 16
+    "${hex[a..a+1]}${hex[b..b+1]}"
+}
+
+pub fn ass_color(s: str, alpha: str) -> str fails { lua.Error } {
+    let a = std.num.parse_u64(alpha) ?? 256
+    if a > 255 { fail invalid("Usa un alfa entero entre 0 y 255") }
+    let color_error = "Usa un color hexadecimal #RRGGBB"
+    if s.len() != 7 || !s.starts_with("#") { fail invalid(color_error) }
+    for i in 1u64..7 {
+        if !is_hex(s.byte(i)) { fail invalid(color_error) }
+    }
+    "&H${hex_byte(a)}${s[5..7]}${s[3..5]}${s[1..3]}&"
+}
+
+pub fn is_hex(c: u8) -> bool {
+    c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
+}
+
+priv fn check_colors(colors: Vec<str>) fails { lua.Error } {
+    if colors.len() != 4 { fail invalid("Faltan colores del estilo.") }
+    for s in colors {
+        if s.len() != 11 || !s.starts_with("&H") || !s.ends_with("&") {
+            fail invalid("Se esperaba un color ASS con alfa.")
+        }
+        for i in 2u64..10 {
+            if !is_hex(s.byte(i)) { fail invalid("Color ASS inválido.") }
+        }
+    }
+}
+
+priv fn check_line(l: Line) -> u64 fails { lua.Error } {
+    check_colors(l.colors)?
+    if l.margins.len() != 3 || l.alignment < 1 || l.alignment > 9 || l.stop < l.start ||
+        l.start < 0 || l.stop > 2147483647 || l.text.len() > 131072 || l.height <= 0.0 ||
+        l.size <= 0.0 || l.layer < 0 || l.layer > 2147483647 || l.ordinal > 2147483647 {
+        fail invalid("Revisa los tiempos, el estilo y el largo de la línea.")
+    }
+    for x in [l.width,l.height,l.size,l.descent,l.sx,l.sy,l.spacing,l.tracking_scale,l.angle,l.outline,
+              l.shadow,l.margins[0],l.margins[1],l.margins[2]] {
+        if !x.is_finite() || x.abs() > 2147483647.0 {
+            fail invalid("El estilo o la medida de la línea están fuera de rango.")
+        }
+    }
+    if l.ruby is .Some(r) {
+        if r.advances.len()!=l.advances.len() || !r.height.is_finite() || r.height<=0.0 || r.height>1000000.0 {
+            fail invalid("Revisa las medidas de las lecturas de furigana.")
+        }
+        if !r.colors.is_empty() { check_colors(r.colors)? }
+        for x in r.advances {
+            if !x.is_finite() || x.abs()>1000000.0 { fail invalid("Ancho de furigana fuera de rango.") }
+        }
+    }
+    if l.kerning.len()>l.glyphs.len() { fail invalid("Hay más pares medidos que caracteres.") }
+    for entry in l.kerning {
+        if entry.pair.len()<2 || entry.pair.len()>8 || !entry.delta.is_finite() || entry.delta.abs()>1000000.0 {
+            fail invalid("Medida no válida para un par de caracteres.")
+        }
+    }
+    if !l.glyphs.is_empty() && l.glyphs.len()!=l.advances.len() { fail invalid("Faltan medidas de caracteres.") }
+    for x in l.glyphs {
+        if !x.is_finite() || x.abs()>1000000.0 { fail invalid("Ancho de carácter fuera de rango.") }
+    }
+    for x in l.advances {
+        if !x.is_finite() || x.abs() > 1000000.0 { fail invalid("Ancho de carácter fuera de rango.") }
+    }
+    l.advances.len()
+}
+
+priv fn execute(bytes: [u8]) -> str needs { std.sys.Env, std.sys.Fs } fails { lua.Error } {
+    let job: Job = try { std.json.decode<Job>(std.text.from_utf8_slice(bytes) ?? "")? } catch {
+        std.json.Bad { .. } => fail invalid("El puente envió datos incompletos. Comprueba la versión de los tres archivos."),
+    }
+    if job.version != 1 || !job.width.is_finite() || !job.height.is_finite() || !job.frame.is_finite() ||
+        job.width <= 0.0 || job.height <= 0.0 || job.frame <= 0.0 || job.width > 1000000.0 ||
+        job.height > 1000000.0 || job.frame > 1000000.0 || job.effects.is_empty() ||
+        job.effects.len() > 6 || !job.syntax_only && job.lines.is_empty() || job.lines.len()+job.neighbors.len() > 100000 {
+        fail invalid("La solicitud no contiene fases o líneas válidas.")
+    }
+    check_colors(job.colors)?
+    if job.controls_only {
+        if !job.syntax_only || job.effects.len()!=1 { fail invalid("Elige un efecto para consultar sus parámetros.") }
+        let effect=Effect.parse(job.effects[0])?
+        return parameter_rows(effect.variables)
+    }
+    if job.syntax_only {
+        for fields in job.effects {
+            let f = Effect.parse(fields)?
+            let code = formula(f)?
+            if (try lua.compile(code)) is .Err(error) { fail compile_failure(f,code,error.message) }
+        }
+        return "DONE\t0\t0\n"
+    }
+    let count: u64 = 0
+    for l in job.lines { count += check_line(l)? }
+    for l in job.neighbors { count += check_line(l)? }
+    if count > 2000000 { fail invalid("La selección supera dos millones de caracteres.") }
+    render(job)?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Stdio.read_all_bytes(67108864)?
+    let result = try execute(bytes)
+    match result {
+        .Ok(text) => {
+            std.sys.Stdio.write_out(text)?
+            0
+        },
+        .Err(e) => {
+            std.sys.Stdio.write_out("ERROR\t${escape(e.message)}\n")?
+            1
+        },
+    }
+}

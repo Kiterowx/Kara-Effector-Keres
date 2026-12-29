@@ -1,0 +1,124 @@
+namespace kite
+
+priv fn horizontal(source: str,pos: u64) -> u64 {
+    let i=pos
+    while i<source.len() && (source.byte(i)==' ' || source.byte(i)=='\t' || source.byte(i)=='\r') { i+=1 }
+    i
+}
+
+pub fn parameter_number(value: str) -> Option<(f64,str)> {
+    if value.is_empty() || value.len()>64 || value.starts_with("+") { return .None }
+    let end=if value.ends_with("f") || value.ends_with("r") { value.len()-1 } else { value.len() }
+    if end==0 || value.byte(end-1)=='.' { return .None }
+    for i in 0..end {
+        let c=value.byte(i)
+        if !digit(c) && c!='.' && c!='-' && c!='+' && c!='e' && c!='E' { return .None }
+    }
+    let n=std.num.parse_f64(value[0..end]) ?? { return .None }
+    if !n.is_finite() { return .None }
+    .Some((n,value[end..value.len()].clone()))
+}
+
+priv fn control_literal(source: str,pos: u64) -> Option<(u64,u64,str)> {
+    let start=horizontal(source,pos)
+    let end=start
+    while end<source.len() {
+        let c=source.byte(end)
+        if c<=32 || c==';' || c==',' || c=='-' && end+1<source.len() && source.byte(end+1)=='-' { break }
+        end+=1
+        if end-start>64 { return .None }
+    }
+    if end==start { return .None }
+    let at=horizontal(source,end)
+    if at<source.len() && source.byte(at)!=';' && !source[at..source.len()].starts_with("--") {
+        if source.byte(at)==',' {
+            if !next_assignment(source,at+1) { return .None }
+        } else if source.byte(at)=='\n' {
+            let i=at+1
+            while i<source.len() && source.byte(i)<=32 { i+=1 }
+            if i<source.len() && !letter(source.byte(i)) && source.byte(i)!=';' && !source[i..source.len()].starts_with("--") { return .None }
+            if source[i..source.len()].starts_with("and ") || source[i..source.len()].starts_with("or ") { return .None }
+        } else { return .None }
+    }
+    let value=source[start..end]
+    if value=="true" || value=="false" { return .Some((start,end,"bool")) }
+    for code in ["li","lo","mid1","mid2","lis","los","liw","low"] {
+        if value.ends_with(code) {
+            let stop=end-code.len()
+            let (_,suffix)=parameter_number(source[start..stop]) ?? { return .None }
+            if !suffix.is_empty() { return .None }
+            return .Some((start,stop,code.clone()))
+        }
+    }
+    let (_,suffix)=parameter_number(value) ?? { return .None }
+    .Some((start,end-suffix.len(),move suffix))
+}
+
+pub struct VariableSite {
+    pub name: str
+    pub row: u64
+    pub eq: u64
+}
+
+pub fn variable_sites(source: str) -> Vec<VariableSite> {
+    let sites:Vec<VariableSite>=[]
+    let depth:u64=0
+    let row:u64=1
+    let line_start=true
+    let i:u64=0
+    while i<source.len() {
+        let c=source.byte(i)
+        let skip=literal_end(source,i)
+        if skip>i {
+            if c!='-' { line_start=false }
+            while i<skip {
+                if source.byte(i)=='\n' { row+=1 }
+                i+=1
+            }
+        } else if letter(c) {
+            let start=i
+            while i<source.len() && (letter(source.byte(i)) || digit(source.byte(i))) { i+=1 }
+            let word=source[start..i]
+            if depth==0 && line_start && word=="local" { continue }
+            if depth==0 && line_start && word.len()<=128 {
+                let eq=horizontal(source,i)
+                if eq<source.len() && source.byte(eq)=='=' && (eq+1==source.len() || source.byte(eq+1)!='=') {
+                    sites.push(VariableSite { name:word.clone(),row:row,eq:eq })
+                }
+            }
+            if word=="function" || word=="if" || word=="do" || word=="repeat" { depth+=1 }
+            else if (word=="end" || word=="until") && depth>0 { depth-=1 }
+            line_start=false
+        } else {
+            if c=='\n' { row+=1 }
+            if c=='(' || c=='[' || c=='{' { depth+=1 }
+            if depth>0 && (c==')' || c==']' || c=='}') { depth-=1 }
+            if c>32 || c=='\n' {
+                line_start=depth==0 && (c=='\n' || c==';' || c==',' && next_assignment(source,i+1))
+            }
+            i+=1
+        }
+    }
+    move sites
+}
+
+pub fn parameter_rows(source: str) -> str {
+    let data:Vec<(str,str)>=[]
+    let seen:Map<str,bool>=[]
+    for site in variable_sites(source) {
+        let word=site.name
+        if seen.contains(word) { seen.insert(word.clone(),false); continue }
+        seen.insert(word.clone(),true)
+        if control_literal(source,site.eq+1) is .Some((a,b,unit)) {
+            let value=source[a..b]
+            data.push((word.clone(),"PARAM\t${site.row}\t$word\t${a+1}\t$value\t$unit\n"))
+        }
+    }
+    let count:u64=0
+    let result=""
+    for (key,line) in data {
+        if seen.get_cloned(key) ?? false { result.push(line); count+=1 }
+    }
+    result.push("DONE\t$count\t0\n")
+    result
+}

@@ -1,0 +1,425 @@
+namespace kite
+
+priv fn arc(a: f64,b: f64,c: f64,d: f64,t: f64) -> f64 {
+    let u = 1.0-t
+    u*u*u*a+3.0*u*u*t*b+3.0*u*t*t*c+t*t*t*d
+}
+
+priv fn contour_steps(p: Point,q: Point,end: Point,spacing: f64) -> f64 {
+    let ax = (q.x-p.x)*2.0
+    let ay = (q.y-p.y)*2.0
+    let bx = (end.x-q.x)*2.0-ax
+    let by = (end.y-q.y)*2.0-ay
+    let norm = bx*bx+by*by
+    let t = if norm==0.0 { 0.0 } else { (-(ax*bx+ay*by)/norm).max(0.0).min(1.0) }
+    let dx = ax+bx*t
+    let dy = ay+by*t
+    let low = (std.f64.sqrt(dx*dx+dy*dy)/1.023).round()*1.023
+    let high = (std.f64.sqrt((ax*ax+ay*ay).max((ax+bx)*(ax+bx)+(ay+by)*(ay+by)))/1.023).round()*1.023
+    if (low/spacing).round()==(high/spacing).round() { return (low/spacing).round() }
+    let sum = 0.0
+    for i in 0u64..1023 {
+        let u = (i.to_f64()+0.5)/1023.0
+        let vx = ax+bx*u
+        let vy = ay+by*u
+        sum += (std.f64.sqrt(vx*vx+vy*vy)/1.023).round()/1000.0
+    }
+    (sum/spacing).round()
+}
+
+
+@derive(Copy, std.Eq)
+pub enum Segments { Curves, Sample, Motion, Redraw, Lines, Beziers }
+
+pub fn flatten(points: Vec<Point>,spacing: f64,mode: Segments) -> Vec<Point> fails { lua.Error } {
+    let sample = mode == .Sample || mode == .Redraw || mode == .Lines || mode == .Beziers
+    let split = sample && mode != .Beziers
+    let out: Vec<Point> = []
+    let k: u64 = 0
+    let cubic = false
+    let first: u64 = 0
+    let step = spacing.max(0.25)
+    while k < points.len() {
+        let p = points[k]
+        if !p.cmd.is_empty() { cubic = p.cmd == "b" }
+        if out.is_empty() || p.cmd == "m" || p.cmd == "n" {
+            first = k
+            out.push(Point { x: p.x,y: p.y,cmd: "m" })
+        } else {
+            let prev = points[k-1]
+            if cubic && mode == .Lines { out.push(p.clone()) }
+            else if cubic && k+2 < points.len() {
+                let q = points[k+1]
+                let end = points[k+2]
+                let steps = if sample || mode==.Motion { contour_steps(p,q,end,step).max(if sample { 0.0 } else { 1.0 }) }
+                    else { ((prev.dist(p)+p.dist(q)+q.dist(end))/step).max(2.0) }
+                let n = bound(steps,32768)?
+                for j in 1..n+1 {
+                    let t = j.to_f64()/n.to_f64()
+                    out.push(Point {
+                        x: arc(prev.x,p.x,q.x,end.x,t), y: arc(prev.y,p.y,q.y,end.y,t), cmd: "l",
+                    })
+                }
+                k += 2
+            } else if split {
+                let close = mode == .Sample && (k+1 == points.len() || points[k+1].cmd == "m" || points[k+1].cmd == "n") &&
+                    p.x == points[first].x && p.y == points[first].y
+                let steps = if close { 0.0 } else { thousandth(prev.dist(p))/step }
+                let n = bound(steps.round(),32768)?
+                for j in 1..n+1 {
+                    let t = j.to_f64()/n.to_f64()
+                    out.push(Point { x: between(prev.x,p.x,t), y: between(prev.y,p.y,t), cmd: "l" })
+                }
+            } else { out.push(p.clone()) }
+        }
+        if out.len() > 131072 { fail invalid("Demasiados segmentos al aplanar la curva.") }
+        k += 1
+    }
+    out
+}
+
+pub fn between_points(a: Point,b: Point,t: f64) -> Point {
+    Point { x:a.x+(b.x-a.x)*t,y:a.y+(b.y-a.y)*t }
+}
+
+pub fn cubic_cut(a: Point,b: Point,c: Point,d: Point,t: f64) -> Vec<Point> {
+    let p=between_points(a,b,t)
+    let q=between_points(b,c,t)
+    let r=between_points(c,d,t)
+    let left=between_points(p,q,t)
+    let right=between_points(q,r,t)
+    let mid=between_points(left,right,t)
+    p.cmd="b"
+    right.cmd="b"
+    [move p,move left,move mid,move right,move r,d.clone()]
+}
+
+priv fn cubic_distance(a: Point,b: Point,c: Point,d: Point,n: u64) -> f64 {
+    let total=0.0
+    let prev = a.clone()
+    for k in 1..n+1 {
+        let t = k.to_f64()/n.to_f64()
+        let p = Point { x: arc(a.x,b.x,c.x,d.x,t),y: arc(a.y,b.y,c.y,d.y,t) }
+        total += (prev.dist(p)*n.to_f64()/1.023).round()*1.023/n.to_f64()
+        prev=move p
+    }
+    total
+}
+
+pub fn measured_length(data: Vec<Point>) -> f64 fails { lua.Error } {
+    let total: f64 = 0.0
+    let i: u64 = 1
+    let cubic = false
+    let n = if data.len()<=1024 { 1023u64 } else { 64u64 }
+    while i<data.len() {
+        let a = data[i-1]
+        let b = data[i]
+        if !b.cmd.is_empty() { cubic = b.cmd=="b" }
+        if cubic {
+            if i+2>=data.len() || !data[i+1].cmd.is_empty() || !data[i+2].cmd.is_empty() {
+                fail invalid("Faltan puntos de control para calcular la longitud de la curva.")
+            }
+            let c = data[i+1]
+            let d = data[i+2]
+            total+=cubic_distance(a,b,c,d,n)
+            i+=2
+        } else if b.cmd!="m" && b.cmd!="n" { total+=(a.dist(b)*1000.0).round()/1000.0 }
+        i+=1
+    }
+    (total*1000.0).round()/1000.0
+}
+
+pub fn length(line: Vec<Point>) -> f64 {
+    let total = 0.0
+    for i in 1u64..line.len() {
+        if line[i].cmd != "m" { total += line[i-1].dist(line[i]) }
+    }
+    total
+}
+
+pub fn along(line: Vec<Point>,dist: f64) -> (f64,f64,f64) {
+    let remaining = dist.max(0.0)
+    for i in 1u64..line.len() {
+        if line[i].cmd == "m" { continue }
+        let a = line[i-1]
+        let b = line[i]
+        let d = a.dist(b)
+        if d > 0.0 && (remaining <= d || i+1 == line.len()) {
+            let t = (remaining/d).min(1.0)
+            let angle = std.f64.atan2(a.y-b.y,b.x-a.x)*57.29577951308232
+            return (between(a.x,b.x,t),between(a.y,b.y,t),angle)
+        }
+        remaining -= d
+    }
+    if !line.is_empty() { return (line[0].x,line[0].y,0.0) }
+    (0.0,0.0,0.0)
+}
+
+pub fn bezier(points: Vec<Point>,t: f64) -> Point {
+    let work = points.clone()
+    evaluate(mut work,t)
+}
+
+priv fn evaluate(mut work: Vec<Point>,t: f64) -> Point {
+    let k = work.len()
+    while k > 1 {
+        for i in 1..k {
+            let x = between(work[i-1].x,work[i].x,t)
+            let y = between(work[i-1].y,work[i].y,t)
+            work[i-1].x = x
+            work[i-1].y = y
+        }
+        k -= 1
+    }
+    work[0].clone()
+}
+
+
+pub fn curve(key: str,a: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+    if a.len() < 2 { fail invalid("Faltan los puntos de la curva.") }
+    let t = arg(a,2)
+    let axis = string_arg(a,3)
+    let points: Vec<Point> = []
+    if a[1] is .Table(_) {
+        if vec_len(a[1])%2!=0 { fail invalid("Se esperaban pares X, Y en los puntos de control.") }
+        let n = vec_len(a[1])/2
+        if n == 0 || n > 128 { fail invalid("La curva debe tener entre 1 y 128 puntos de control.") }
+        for i in 0..n {
+            let x = expect_number(at(a[1],i*2+1) ?? lua.Value.Nil,"La coordenada X del punto ${i+1}")?
+            let y = expect_number(at(a[1],i*2+2) ?? lua.Value.Nil,"La coordenada Y del punto ${i+1}")?
+            points.push(Point { x: x, y: y })
+        }
+        if key=="length" { return [.Num(curve_length(points))] }
+        if key=="tangent" { return [.Num(tangent(points,t)?)] }
+        let q = bezier(points,t)
+        if axis == "x" { return [.Num(q.x)] }
+        if axis == "y" { return [.Num(q.y)] }
+        return [.Num(q.x),.Num(q.y)]
+    }
+    let shape = string_arg(a,1)
+    if key=="trace" { return [trace_path(shape,t)?] }
+    if key=="controls" {
+        let p=drawing_points(shape)?
+        if p.len()>128 { fail invalid("La curva supera los 128 puntos de control.") }
+        return [controls(p,0,p.len())]
+    }
+    let data = coords(shape)?
+    if key=="segments" { return [segments(data)?] }
+    if key == "redraw" {
+        if a.len()<3 { fail invalid("Falta el paso de shape.redraw.") }
+        let step = expect_number(a[2],"El paso de shape.redraw")?
+        if step <= 0.0 { fail invalid("El paso de shape.redraw debe ser mayor que cero.") }
+        let mode: Segments = match axis {
+            "line" => .Lines,
+            "bezier" => .Beziers,
+            "filter" => return as_text(draw(subdivide(data,step)?)),
+            "all" => .Redraw,
+            _ => fail invalid("La sección de shape.redraw debe ser \"all\", \"line\" o \"bezier\"."),
+        }
+        return as_text(draw(flatten(data,step,mode)?))
+    }
+    if key=="length" { return [.Num(measured_length(data)?)] }
+    let line = flatten(data,2.0,.Curves)?
+    let total = length(line)
+
+    let (x,y,r) = along(line,t*total)
+    if axis == "x" { return [.Num(x)] }
+    if axis == "y" { return [.Num(y)] }
+    [.Num(x),.Num(y),.Num(r)]
+}
+
+priv fn controls(points: Vec<Point>,start: u64,stop: u64) -> lua.Value {
+    let result:Vec<lua.Entry>=[]
+    for i in start..stop {
+        push_val(mut result,.Num(points[i].x))
+        push_val(mut result,.Num(points[i].y))
+    }
+    .Table(move result)
+}
+
+priv fn segments(points: Vec<Point>) -> lua.Value fails { lua.Error } {
+    let result:Vec<lua.Entry>=[]
+    let i:u64=1
+    let cubic=false
+    while i<points.len() {
+        let cmd=points[i].cmd
+        if !cmd.is_empty() { cubic=cmd=="b" }
+        if cmd=="m" || cmd=="n" { i+=1; continue }
+        let end=if cubic { i+3 } else { i+1 }
+        if end>points.len() { fail invalid("Faltan puntos de control en el segmento de shape.length.") }
+        push_val(mut result,controls(points,i-1,end))
+        i=end
+    }
+    .Table(move result)
+}
+
+priv fn tangent(points: Vec<Point>,t: f64) -> f64 fails { lua.Error } {
+    if points.len()<2 { fail invalid("math.angle_bezier necesita dos puntos distintos como mínimo.") }
+    let derivative:Vec<Point>=[]
+    for i in 1..points.len() {
+        derivative.push(Point { x:points[i].x-points[i-1].x,y:points[i].y-points[i-1].y })
+    }
+    let v=bezier(derivative,t)
+    if v.x==0.0 && v.y==0.0 {
+        v=bezier(derivative,if t<0.5 { t+0.000001 } else { t-0.000001 })
+    }
+    if v.x==0.0 && v.y==0.0 { fail invalid("La tangente de math.angle_bezier no tiene dirección en este punto.") }
+    let angle=std.f64.atan2(-v.y,v.x)*57.29577951308232
+    thousandth(if angle>90.0 { angle-180.0 } else if angle< -90.0 { angle+180.0 } else { angle })
+}
+
+priv fn curve_length(points: Vec<Point>) -> f64 {
+    if points.len()<2 { return 0.0 }
+    if points.len()==2 { return thousandth(points[0].dist(points[1])) }
+    let sum=0.0
+    let last=points[0].clone()
+    let work=points.clone()
+    for j in 1u64..1024 {
+        let t=j.to_f64()/1023.0
+        let p=if points.len()==4 {
+            Point { x:arc(points[0].x,points[1].x,points[2].x,points[3].x,t),
+                y:arc(points[0].y,points[1].y,points[2].y,points[3].y,t) }
+        } else {
+            for i in 0..points.len() {
+                work[i].x=points[i].x
+                work[i].y=points[i].y
+            }
+            evaluate(mut work,t)
+        }
+        sum+=thousandth(p.dist(last))
+        last=move p
+    }
+    thousandth(sum)
+}
+
+pub fn polynomial_term(name: str,args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+    let single=name=="factk"
+    let n=arg(args,if single { 1u64 } else { 2u64 },-1.0)
+    if n<0.0 || n>170.0 || n!=n.floor() { fail invalid("El grado de math.${name} debe ser un entero entre 0 y 170.") }
+    let value=1.0
+    if single {
+        for k in 2u64..n.to_u64()+1 { value*=k.to_f64() }
+        return [.Num(value)]
+    }
+    let i=arg(args,1,-1.0)
+    if i<0.0 || i>n || i!=i.floor() { fail invalid("El índice de math.bernstein debe ser un entero entre 0 y ${number(n)}.") }
+    if args.len()<4 { fail invalid("Falta el parámetro t de math.bernstein.") }
+    let t=expect_number(args[3],"El parámetro t de math.bernstein")?
+    for k in 1u64..i.to_u64()+1 { value*=(n+1.0-k.to_f64())/k.to_f64() }
+    value*=std.f64.pow(t,i)*std.f64.pow(1.0-t,n-i)
+    if !value.is_finite() { fail invalid("El resultado de math.bernstein está fuera de rango.") }
+    [.Num(value)]
+}
+
+priv fn cut_lengths(mut data: Vec<Point>) -> Vec<f64> fails { lua.Error } {
+    let values: Vec<f64>=[]
+    let cubic=false
+    let i:u64=0
+    let steps=if data.len()<=1024 { 1023u64 } else { 64u64 }
+    while i<data.len() {
+        let p=data[i]
+        if !p.cmd.is_empty() { cubic=p.cmd=="b" }
+        if i==0 || p.cmd=="m" || p.cmd=="n" {
+            values.push(0.0)
+        } else if cubic {
+            if i+2>=data.len() { fail invalid("Faltan puntos de control para cortar la curva.") }
+            values.push(cubic_distance(data[i-1],data[i],data[i+1],data[i+2],steps))
+            values.push(0.0)
+            values.push(0.0)
+            data[i].cmd="b"
+            i+=2
+        } else {
+            values.push((data[i-1].dist(p)*1000.0).round()/1000.0)
+            data[i].cmd="l"
+        }
+        i+=1
+    }
+    values
+}
+
+priv fn cut_origin(v: lua.Value,b: Box) -> Option<Point> fails { lua.Error } {
+    if v is .Nil || v is .Bool(false) { return .None }
+    let x=b.left+b.w/2.0
+    let y=b.top+b.h/2.0
+    if v is .Table(_) && vec_len(v)==2 {
+        let center=Box { w:x,h:y }
+        x=amount(at(v,1) ?? lua.Value.Nil,center,"La coordenada X de shape.cut")?
+        y=amount(at(v,2) ?? lua.Value.Nil,center,"La coordenada Y de shape.cut")?
+    } else if !(v is .Bool(true)) {
+        fail invalid("Para cerrar las partes de shape.cut indica true o un punto {x, y}.")
+    }
+    .Some(Point { x:x,y:y })
+}
+
+priv fn emit_part(mut parts: Vec<lua.Entry>,path: str,center: Option<Point>) {
+    if center is .Some(c) && !path.is_empty() {
+        let out=""
+        add_point(mut out,"m",c.x,c.y)
+        out.push("l")
+        out.push(path[1..path.len()])
+        add_point(mut out,"l",c.x,c.y)
+        push_val(mut parts,lua.Value.from_str(out))
+    } else { push_val(mut parts,lua.Value.from_str(path)) }
+}
+
+pub fn cut_path(a: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+    if a.len()<3 { fail invalid("shape.cut requiere el dibujo y la posición del corte.") }
+    let data=coords(string_arg(a,1))?
+    if data.len()<2 { fail invalid("El dibujo de shape.cut necesita al menos dos puntos.") }
+    let center: Option<Point>=.None
+    let count:u64=2
+    let fraction=0.0
+    if a[2] is .Table(_) {
+        let list=number_list(a[2],"El número de partes de shape.cut",1)?
+        if list.is_empty() { fail invalid("Indica el número de partes de shape.cut entre llaves.") }
+        let n=list[0].ceil().abs().max(3.0)
+        if n>4096.0 { fail invalid("shape.cut admite hasta 4096 partes.") }
+        count=n.to_u64()
+        if a.len()>3 { center=cut_origin(a[3],bounds(data))? }
+    } else {
+        fraction=expect_number(a[2],"La posición del corte de shape.cut")?.max(0.0).min(1.0)
+    }
+    let lengths=cut_lengths(mut data)?
+    let total=0.0
+    for v in lengths { total+=v }
+    if total==0.0 { fail invalid("No se puede cortar un dibujo de longitud cero en shape.cut.") }
+    let parts: Vec<lua.Entry>=[]
+    let i:u64=0
+    let remaining=total
+    for k in 0..count {
+        let portion=if k==count-1 { 1.0 } else if count==2 { fraction } else { 1.0/(count-k).to_f64() }
+        let target=portion*remaining
+        let path=""
+        if target>0.0 && i>0 && i<data.len() && data[i].cmd!="m" && data[i].cmd!="n" {
+            add_point(mut path,"m",data[i-1].x,data[i-1].y)
+        }
+        while i<data.len() && (target>0.00000001 || portion==1.0) {
+            let len=lengths[i]
+            let span:u64=if data[i].cmd=="b" { 3 } else { 1 }
+            if target+0.00000001>=len || portion==1.0 || i==0 {
+                for j in i..i+span { add_point(mut path,data[j].cmd,data[j].x,data[j].y) }
+                target-=len
+                remaining-=len
+                i+=span
+            } else {
+                let t=target/len
+                let rest=len-target
+                if span==1 {
+                    let p=between_points(data[i-1],data[i],t)
+                    add_point(mut path,"l",p.x,p.y)
+                    data[i-1]=move p
+                } else {
+                    let split=cubic_cut(data[i-1],data[i],data[i+1],data[i+2],t)
+                    for j in 0..3 { add_point(mut path,split[j].cmd,split[j].x,split[j].y) }
+                    for j in 0..3 { data[i+j-1]=split[j+2].clone() }
+                    rest=cubic_distance(data[i-1],data[i],data[i+1],data[i+2],1023)
+                }
+                lengths[i]=rest
+                remaining+=rest-len
+                break
+            }
+        }
+        emit_part(mut parts,path,center)
+    }
+    [.Table(move parts)]
+}

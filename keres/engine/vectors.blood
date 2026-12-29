@@ -1,0 +1,137 @@
+namespace kite
+
+pub fn thousandth(x: f64) -> f64 {
+    (1000.0*x+0.5).floor()/1000.0
+}
+
+pub fn projection(angle: f64,radius: f64,horizontal: bool) -> f64 {
+    if angle.abs()>2147483647.0 || radius.abs()>2147483647.0 { return std.f64.NAN }
+    let p=polar(angle,radius)
+    thousandth(if horizontal { p.x } else { p.y })
+}
+
+pub fn cartesian(args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+    if args.len()<3 { fail invalid("math.polar necesita el ángulo y el radio.") }
+    let angle=expect_number(args[1],"El ángulo de math.polar")?
+    let radius=expect_number(args[2],"El radio de math.polar")?
+    let axis=string_arg(args,3)
+    let p=polar(angle,radius)
+    if axis=="x" { return [.Num(thousandth(p.x))] }
+    if axis=="y" { return [.Num(thousandth(p.y))] }
+    if args.len()>3 && !(args[3] is .Nil) && axis!="xy" {
+        fail invalid("El eje de math.polar debe ser x, y o xy. Recibido «${excerpt(axis,40)}».")
+    }
+    [.Num(thousandth(p.x)),.Num(thousandth(p.y))]
+}
+
+pub fn drawing_points(path: str) -> Vec<Point> fails { lua.Error } {
+    let raw=path.trim()
+    if raw.is_empty() { fail invalid("Faltan las coordenadas de los puntos.") }
+    let c=raw.byte(0)
+    if digit(c) || c=='-' || c=='+' || c=='.' { return coords("m ${raw}")? }
+    coords(raw)?
+}
+
+priv fn components(mut result: Vec<f64>,v: lua.Value,label: str) fails { lua.Error } {
+    if v is .Table(t) {
+        if t.len()!=2 && t.len()!=4 { fail invalid("$label debe contener uno o dos pares de coordenadas X, Y.") }
+        for j in 1u64..t.len()+1 {
+            result.push(expect_number(at(v,j) ?? lua.Value.Nil,"$label · coordenada $j")?)
+        }
+        return
+    }
+    if v.to_str() is .Some(path) {
+        let number=std.num.parse_f64(path.trim()) ?? std.f64.NAN
+        if number.is_finite() && number.abs()<=2147483647.0 { result.push(number); return }
+        if !path.contains(" ") && !path.contains(",") && !path.contains("\t") { fail invalid("$label necesita un número o un punto. Recibido «${excerpt(path,40)}».") }
+        let points=drawing_points(path)?
+        if points.is_empty() { fail invalid("$label necesita al menos un punto.") }
+        let limit=if points.len()>2 { 2u64 } else { points.len() }
+        for i in 0..limit {
+            result.push(points[i].x)
+            result.push(points[i].y)
+        }
+        return
+    }
+    result.push(expect_number(v,label)?)
+}
+
+pub fn vector_measure(name: str,args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+    let values:Vec<f64>=[]
+    let stop=args.len()
+    while stop>1 && args[stop-1] is .Nil { stop-=1 }
+    for i in 1u64..stop {
+        components(mut values,args[i],"El argumento $i de math.$name")?
+    }
+    if values.len()!=2 && values.len()!=4 {
+        fail invalid("math.${name} necesita uno o dos puntos completos. Se recibieron ${values.len()} coordenadas.")
+    }
+    let x=if values.len()==4 { values[2]-values[0] } else { values[0] }
+    let y=if values.len()==4 { values[3]-values[1] } else { values[1] }
+    if name=="distance" { return [.Num(thousandth(std.f64.sqrt(x*x+y*y)))] }
+    if x==0.0 && y==0.0 { return [.Num(0.0)] }
+    let angle=std.f64.atan2(-y,x)*57.29577951308232
+    [.Num(thousandth(if angle<0.0 { angle+360.0 } else { angle }))]
+}
+
+pub fn intersect(args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+    if args.len()!=9 { fail invalid("math.intersect necesita cuatro puntos, cada uno con coordenadas X, Y.") }
+    let p:[f64;8]=[0.0;8]
+    for i in 0u64..8 { p[i]=expect_number(args[i+1],"La coordenada ${i+1} de math.intersect")? }
+    let dx=p[2]-p[0]
+    let dy=p[3]-p[1]
+    let ex=p[6]-p[4]
+    let ey=p[7]-p[5]
+    if (dx==0.0 && dy==0.0) || (ex==0.0 && ey==0.0) {
+        fail invalid("Cada recta de math.intersect necesita dos puntos distintos.")
+    }
+    let determinant=dx*ey-dy*ex
+    if determinant==0.0 { return as_text("las rectas son paralelas") }
+    let t=((p[4]-p[0])*ey-(p[5]-p[1])*ex)/determinant
+    [.Num(thousandth(p[0]+t*dx)),.Num(thousandth(p[1]+t*dy))]
+}
+
+priv fn rotated(p: lua.Value,axis: str,c: f64,s: f64) -> lua.Value fails { lua.Error } {
+    if p is .Table(t) {
+        if t.is_empty() { return .Table([]) }
+        if t[0].value is .Table(_) {
+            let result:Vec<lua.Entry>=[]
+            for e in t {
+                result.push(lua.Entry { key:e.key.clone(),value:rotated(e.value,axis,c,s)? })
+            }
+            return .Table(move result)
+        }
+        if t.len()!=2 && t.len()!=3 { fail invalid("math.rotate necesita dos o tres coordenadas por punto.") }
+        let x=expect_number(at(p,1) ?? lua.Value.Nil,"La coordenada X de math.rotate")?
+        let y=expect_number(at(p,2) ?? lua.Value.Nil,"La coordenada Y de math.rotate")?
+        let z=if t.len()==3 { expect_number(at(p,3) ?? lua.Value.Nil,"La coordenada Z de math.rotate")? } else { 0.0 }
+        let result:Vec<lua.Entry>=[]
+        push_val(mut result,.Num(if axis=="x" { x } else if axis=="y" { c*x+s*z } else { c*x-s*y }))
+        push_val(mut result,.Num(if axis=="x" { c*y-s*z } else if axis=="y" { y } else { s*x+c*y }))
+        push_val(mut result,.Num(if axis=="x" { s*y+c*z } else if axis=="y" { c*z-s*x } else { z }))
+        return .Table(move result)
+    }
+    if p.to_str() is .Some(path) {
+        let points=drawing_points(path)?
+        for q in mut points {
+            let x=q.x
+            let y=q.y
+            if axis!="x" { q.x=if axis=="z" { c*x-s*y } else { c*x } }
+            if axis!="y" { q.y=if axis=="z" { c*y+s*x } else { c*y } }
+        }
+        let text=draw(points).trim()
+        if !path.contains("m") && !path.contains("n") && text.starts_with("m ") {
+            return lua.Value.from_str(text[2..text.len()])
+        }
+        return lua.Value.from_str(text)
+    }
+    fail invalid("math.rotate requiere un punto, una lista de puntos o un dibujo ASS.")
+}
+
+pub fn rotate_vector(args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+    if args.len()<4 { fail invalid("math.rotate necesita un punto, el eje y el ángulo.") }
+    let angle=expect_number(args[3],"El ángulo de math.rotate")?*0.017453292519943295
+    let axis=if args[2] is .Nil { "z" } else { string_arg(args,2) }
+    if axis!="x" && axis!="y" && axis!="z" { fail invalid("El eje de math.rotate debe ser x, y o z.") }
+    [rotated(args[1],axis,std.f64.cos(angle),std.f64.sin(angle))?]
+}

@@ -1,0 +1,255 @@
+namespace kite
+
+pub fn arg(args: [lua.Value], index: u64, default_value: f64 = 0.0) -> f64 {
+    if index < args.len() { numeric(args[index],default_value) } else { default_value }
+}
+
+pub fn string_arg(args: [lua.Value], i: u64) -> str {
+    if i < args.len() { show_value(args[i]) } else { "" }
+}
+
+pub fn delay_offset(mode: str, d: f64, i: f64, n: f64) -> f64 {
+    match mode {
+        "li" => d*(i-1.0)-200.0,
+        "lo" => d*(i-n-1.0)+200.0,
+        "mid1" => if i <= (n+1.0)/2.0 { d*(i-1.0)-200.0 } else { d*(n-i+0.5)-200.0 },
+        "mid2" => if i >= (n+1.0)/2.0 { d*(i-n-1.0)-200.0 } else { d*(0.5-i)-200.0 },
+        _ => d,
+    }
+}
+
+priv fn retime(a: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+    let mode = string_arg(a,1)
+    let x = arg(a,2)
+    let y = arg(a,3)
+    let start = arg(a,4)
+    let stop = arg(a,5)
+    let syl = start+arg(a,6)
+    let end_syl = start+arg(a,7)
+    let word = start+arg(a,8)
+    let end_word = start+arg(a,9)
+    let glyph = start+arg(a,10)
+    let end_glyph = start+arg(a,11)
+    let fx = arg(a,12)
+    let end_fx = arg(a,13)
+    let furi = start+arg(a,16,arg(a,6))
+    let end_furi = start+arg(a,17,arg(a,7))
+    let (p,q) = match mode {
+        "set" | "abs" => (0.0f64,0.0f64),
+        "line" | "linepct" => (start,stop),
+        "preline" => (start,start),
+        "postline" => (stop,stop),
+        "syl" | "sylpct" => (syl,end_syl),
+        "presyl" => (syl,syl),
+        "postsyl" => (end_syl,end_syl),
+        "word" | "wordpct" => (word,end_word),
+        "preword" => (word,word),
+        "postword" => (end_word,end_word),
+        "char" | "charpct" => (glyph,end_glyph),
+        "prechar" => (glyph,glyph),
+        "postchar" => (end_glyph,end_glyph),
+        "furi" | "furipct" => (furi,end_furi),
+        "prefuri" => (furi,furi),
+        "postfuri" => (end_furi,end_furi),
+        "fxpretime" => (fx,fx),
+        "fxtime" | "fxpct" => (fx,end_fx),
+        "fxposttime" => (end_fx,end_fx),
+        "start2syl" => (start,syl),
+        "start2word" => (start,word),
+        "start2char" => (start,glyph),
+        "start2furi" => (start,furi),
+        "syl2end" => (end_syl,stop),
+        "word2end" => (end_word,stop),
+        "char2end" => (end_glyph,stop),
+        "furi2end" => (end_furi,stop),
+        "startsyl2char" => (syl,glyph),
+        "startword2syl" => (word,syl),
+        "startword2char" => (word,glyph),
+        "syl2endword" => (end_syl,end_word),
+        "char2endsyl" => (end_glyph,end_syl),
+        "char2endword" => (end_glyph,end_word),
+        "sylmodule" => {
+            let j = arg(a,14,1.0)
+            let step = (end_syl-syl+x+y)/arg(a,15,1.0).max(1.0)
+            return [.Num(syl+x+step*(j-1.0)),.Num(syl+x+step*j)]
+        },
+        _ => fail invalid("Modo de retime desconocido \"${excerpt(mode,60)}\". Usa un modo como line, syl o preline."),
+    }
+    if mode.ends_with("pct") { return [.Num(p+x*(q-p)/100.0),.Num(p+y*(q-p)/100.0)] }
+    [.Num(p+x),.Num(q+y)]
+}
+
+priv fn find_line(lines: Vec<Line>,n: u64) -> Option<u64> {
+    let low: u64 = 0
+    let high = lines.len()
+    while low < high {
+        let mid = low+(high-low)/2
+        let value = ordinal(lines[mid],mid+1)
+        if value == n { return .Some(mid) }
+        if value < n { low=mid+1 } else { high=mid }
+    }
+    .None
+}
+
+pub fn check_numbers(value: lua.Value,depth: u64 = 0) fails { lua.Error } {
+    if value is .Num(n) && !n.is_finite() { fail invalid("La fórmula generó un valor no finito.") }
+    if value is .Table(entries) {
+        if depth >= 64 { fail invalid("Tabla demasiado anidada.") }
+        for entry in entries { check_numbers(entry.value,depth+1)? }
+    }
+}
+
+pub layer Native(job: Job, layouts: Vec<Layout>, index: u64, fonts: std.sync.Mutex<Fonts>, track: std.sync.Mutex<TextPath>): lua.Host needs { std.sys.Fs, std.sys.Env } {
+    fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        for v in args { check_numbers(v)? }
+        let key = string_arg(args,0)
+        if name != "native" { fail invalid("Función desconocida.") }
+        if key=="member" {
+            let path=string_arg(args,1)
+            let field=string_arg(args,2)
+            let choice=closest_field(field,string_arg(args,3))
+            if !choice.is_empty() { fail invalid("Comprueba si \"$path.$field\" debería ser \"$path.$choice\".") }
+            return [.Nil]
+        }
+        if key == "outline" || key == "measure" {
+            let text = string_arg(args,1)
+            return std.sync.Mutex.with<Fonts,Result<Vec<lua.Value>,lua.Error>>(fonts,|mut f: Fonts| {
+                try f.outline(job.lines[index-1],layouts[index-1],text,key=="measure")
+            })?
+        }
+        if key == "ordinal" || key == "line" {
+            let n = arg(args,1)
+            if !n.is_finite() || n < 1.0 || n > 2147483647.0 || n != n.floor() { return [.Nil] }
+            let i = n.to_u64()
+            if key == "ordinal" {
+                if i > job.lines.len() { return [.Nil] }
+                return [.Num(ordinal(job.lines[i-1],i).to_f64())]
+            }
+            if find_line(job.lines,i) is .Some(idx) {
+                return [line_value(job,job.lines[idx],layouts[idx],idx+1)]
+            }
+            if find_line(job.neighbors,i) is .Some(idx) {
+                let l = job.neighbors[idx]
+                return [line_value(job,l,layout(job,l)?,i)]
+            }
+            return [.Nil]
+        }
+        if key == "edges" { return [time_edges(args)?] }
+        if key == "peak" {
+            if args.len()!=3 { fail invalid("Faltan las duraciones de time_peak.") }
+            let rise = expect_number(args[1],"La duración de subida de time_peak")?
+            let span = expect_number(args[2],"La duración total de time_peak")?
+            if rise<0.0 || span<0.0 { fail invalid("Las duraciones de time_peak deben ser mayores o iguales a 0.") }
+            return [.Num(peak_time(rise,span))]
+        }
+        if key == "delay" {
+            let mode = string_arg(args,1)
+            numeric_option(args,2,"El intervalo de time_$mode")?
+            let default_d = if mode == "li" || mode == "lo" { 40.0 } else { 30.0 }
+            return [.Num(delay_offset(mode,arg(args,2,default_d),arg(args,3),arg(args,4)))]
+        }
+        if key == "retime" { return retime(args)? }
+        if key == "size" || key == "ratio" || key == "displace" || key == "rotate" ||
+            key == "width" || key == "height" || key == "divide" || key == "clip_shape" ||
+            key == "array" || key == "reflect" || key == "reverse" || key == "info" || key == "ASSDraw3" ||
+            key == "round" || key == "points" || key == "linear" || key == "oblique" || key == "to_bezier" {
+            return geometry(key,args)?
+        }
+        if key == "matrix" { return matrix(args)? }
+        if key == "row" { return as_text(shape_row(args)?) }
+        if key == "lightning" { return as_text(lightning(args)?) }
+        if key == "edge_clip" { return as_text(edge_clip(args)?) }
+        if key == "scatter_clip" { return as_text(scatter_clip(args)?) }
+        if key == "split_clip" { return as_text(split_clip(args)?) }
+        if key == "clip" { return as_text(clip(args)?) }
+        if key == "jump" || key == "lmove" || key == "smove" || key == "omove" ||
+            key == "rmove" || key == "rmove2" || key == "rmove3" || key == "rmove4" { return as_text(motion(args)?) }
+        if key == "percent" { return as_text(percent_counter(args)?) }
+        if key == "sweep" { return as_text(sweep(args)?) }
+        if key == "oscill_fr" { return rotation_cycle(args)? }
+        if key == "oscill" { return as_text(oscillate(args)?) }
+        if key == "rf2" {
+            if args.len()<2 { fail invalid("Falta el contexto de Rf2.") }
+            let scope = args[1]
+            let fraction = args.len()==2 || args[2] is .Nil
+            let factor = if fraction { 1000.0 } else { 1.0 }
+            let single = !fraction && (args.len()<4 || args[3] is .Nil)
+            let low = if single { 1.0 } else { arg(args,2) }
+            let high = if single { arg(args,2) } else { arg(args,3,1.0) }
+            return [.Num(fixed_random(scope,low,high,arg(args,4,num_at(scope,3)),arg(args,5),factor))]
+        }
+        if key == "stairs" { return as_text(stairs(args)?) }
+        if key == "syllable_angles" { return syllable_angles(args,layouts[index-1].syls)? }
+        if key == "syllable_progress" { return as_text(syllable_progress(args,layouts[index-1])?) }
+        if key == "equalizer" { return as_text(equalizer(args,layouts[index-1].syls,job.width/1280.0)?) }
+        if key == "glitter" { return glitter(args)? }
+        if key == "ipol" { return interpolate(args)? }
+        if key=="cut" { return cut_path(args)? }
+        if key=="polygon" || key=="cake" { return as_text(sectors(key,args)?) }
+        if key=="banner" { return as_text(banner(args)?) }
+        if key=="polyline" { return as_text(polyline(args)?) }
+        if key=="line_strip" { return as_text(line_strip(args)?) }
+        if key=="bolt" { return as_text(bolt_path(args)?) }
+        if key=="scatter" { return as_text(scatter_shapes(args)?) }
+        if key=="strip" { return as_text(strip_gradient(args)?) }
+        if key=="gear" { return as_text(gear(args)?) }
+        if key == "multi1" || key == "multi2" || key == "multi3" || key == "multi4" {
+            return as_text(pattern(key,args)?)
+        }
+        if key == "animated" { return as_text(animated(args)?) }
+        if key=="distance" || key=="angle" { return vector_measure(key,args)? }
+        if key=="polar" { return cartesian(args)? }
+        if key=="intersect" { return intersect(args)? }
+        if key=="indices" { return indices(args)? }
+        if key=="circle" { return circle_geometry(string_arg(args,1))? }
+        if key=="text_bezier" {
+            return std.sync.Mutex.with<TextPath,Result<Vec<lua.Value>,lua.Error>>(track,|mut path: TextPath| {
+                try path.place(args)
+            })?
+        }
+        if key=="vector_rotation" { return rotate_vector(args)? }
+        if key=="factk" || key=="bernstein" { return polynomial_term(key,args)? }
+        if key=="length" || key=="trace" || key=="bezier" || key=="redraw" || key=="controls" || key=="tangent" || key=="segments" {
+            return curve(key,args)?
+        }
+        if key == "morph" { return morph(args)? }
+        if key == "insert" { return insert_points(args)? }
+        if key == "noise" { return noise(args)? }
+        if key == "warp" { return warp(args)? }
+        if key=="particle_position" {
+            if args.len()==3 { return as_text("\\pos(${number(arg(args,1))},${number(arg(args,2))})") }
+            return as_text(timed_move(arg(args,1),arg(args,2),arg(args,3),arg(args,4),arg(args,5),arg(args,6)))
+        }
+        if key=="particle_move" { return as_text(particle_move(arg(args,1),arg(args,2),arg(args,3),arg(args,4))) }
+        if key=="particle_defaults" { return as_text(particle_defaults(string_arg(args,1),arg(args,2)>0.0)) }
+        if key=="validate_shapes" {
+            if args.len()<2 || vec_len(args[1])==0 { fail invalid("Falta la lista de dibujos.") }
+            for i in 1u64..vec_len(args[1])+1 {
+                let shape=at(args[1],i) ?? lua.Value.Nil
+                let path=shape.to_str() ?? { fail invalid("El dibujo $i de shape.pick debe ser texto.") }
+                try { validate_path(path)? } catch {
+                    lua.Error { message,.. } => fail invalid("Dibujo $i de shape.pick. $message"),
+                }
+            }
+            return []
+        }
+        if key == "pixels" { return pixels(args)? }
+        if key == "stroke" { return as_text(stroke(args)?) }
+        if key == "bend" { return as_text(bend(args)?) }
+        if key == "trajectory" || key == "Ltrajectory" || key == "Strajectory" {
+            return as_text(trajectory(key,args)?)
+        }
+        if key == "characters" { return characters(args)? }
+        if key == "kana" { return as_text(convert_kana(string_arg(args,1),string_arg(args,2))) }
+        if key=="palette" {
+            let color=try { normalize_color(string_arg(args,1),false)? } catch {
+                lua.Error { message,.. } => fail invalid("Color ${string_arg(args,2)} de la paleta. $message"),
+            }
+            return as_text(color)
+        }
+        if key == "channels" { return color_function(args)? }
+        if key == "schedule" { return as_text(schedule(args)?) }
+        fail invalid("Función no disponible en el motor: $key")
+    }
+    fn print(_text: str) {}
+}
